@@ -100,14 +100,14 @@ The plugin creates a commented template on first start:
 Edits apply live.
 
 ```ini
-[server]
-address = vh.example.com:47812   ; instead of the channel tag
-key = secret
+;[server]
+;address = vh.example.com:47812   ; instead of the channel tag
+;key = secret
 [player]
 name = Ragnar                    ; your character, if your Mumble name differs
-[radio]
-start = 40                       ; any radio setting, for you only
-squelch = off
+;[radio]
+;start = 40                       ; any radio setting, for you only
+;squelch = off
 ```
 
 ## Building
