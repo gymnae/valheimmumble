@@ -15,7 +15,7 @@ using UnityEngine;
 
 namespace ValheimMumbleRadio
 {
-    [BepInPlugin(Guid, "Mumble Radio Server", "2.0.0")]
+    [BepInPlugin(Guid, "Mumble Radio Server", "2.1.0")]
     public class MumbleRadioServer : BaseUnityPlugin
     {
         public const string Guid = "de.grundstil.valheim.mumbleradio.server";

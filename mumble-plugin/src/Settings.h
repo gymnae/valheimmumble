@@ -2,6 +2,7 @@
 //
 // Players normally configure nothing: the server address comes from a tag in the Mumble channel
 // description, e.g.   valheim-radio=play.example.com:47812/secretkey
+// Several servers can be listed; the plugin connects to all and uses the one the player is on.
 // The optional ini file (see settingsPath()) can override the address, the character name and any
 // of the radio parameters the server hands out.
 #pragma once
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace vr {
 
@@ -32,16 +34,21 @@ struct RadioOverrides {
 };
 
 struct LocalSettings {
-	std::optional< Endpoint > server; // [server] address/key
-	std::string characterName;        // [player] name
-	RadioOverrides radio;             // [radio] ...
+	std::vector< Endpoint > servers; // [server] address/key
+	std::string characterName;       // [player] name
+	RadioOverrides radio;            // [radio] ...
 };
 
-// "host", "host:port", "host:port/key", "host/key"; returns nullopt if unusable.
-std::optional< Endpoint > parseAddress(const std::string &text);
+// The most servers used at once; further ones are ignored.
+constexpr size_t kMaxServers = 8;
 
-// Finds "valheim-radio=<address>" inside a (possibly HTML) channel description.
-std::optional< Endpoint > findChannelTag(const std::string &description);
+// "host", "host:port", "host:port/key", "host/key", or several servers sharing one key, separated by
+// commas: "host:port,port,otherhost:port/key" (a bare port belongs to the host before it). Everything
+// after the first '/' is the key, commas included. Unusable entries are left out.
+std::vector< Endpoint > parseAddresses(const std::string &text);
+
+// Finds every "valheim-radio=<addresses>" inside a (possibly HTML) channel description, in order.
+std::vector< Endpoint > findChannelTags(const std::string &description);
 
 std::string settingsPath();
 LocalSettings parseIni(const std::string &content);

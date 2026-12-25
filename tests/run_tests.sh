@@ -14,7 +14,16 @@ echo "== plugin end-to-end (fake Mumble + fake Valheim server)"
 g++ -std=c++17 -O1 -I"$P/include" -I"$P/src" "$ROOT/tests/plugin_harness.cpp" "$P/src/Settings.cpp" \
     -o "$OUT/harness" -ldl -pthread
 mkdir -p "$OUT/xdg/Mumble"
-XDG_CONFIG_HOME="$OUT/xdg" "$OUT/harness" "$OUT/libvalheim_radio.so"
+mkdir -p "$OUT/xdg-multi/Mumble"
+XDG_CONFIG_HOME="$OUT/xdg-multi" "$OUT/harness" "$OUT/libvalheim_radio.so" multi >"$OUT/multi.log" 2>&1 &
+MULTI=$!
+RC=0
+XDG_CONFIG_HOME="$OUT/xdg" "$OUT/harness" "$OUT/libvalheim_radio.so" || RC=$?
+
+echo "== several Valheim servers (ran alongside)"
+wait "$MULTI" || RC=$?
+cat "$OUT/multi.log"
+[ "$RC" = 0 ]
 
 echo "== radio effect render"
 g++ -std=c++17 -O2 -I"$P/src" "$P/tools/radio_demo.cpp" "$P/src/RadioFx.cpp" -o "$OUT/radio_demo"

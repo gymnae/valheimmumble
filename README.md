@@ -28,7 +28,7 @@ Valheim server + mod ──TCP 47812, ~15×/s: every player's name, position, fa
   name to the other players' plugins.
 - **Zero-config discovery.** The admin puts a tag like `valheim-radio=vh.example.com:47812/secret` into
   the Mumble channel description, or the root channel's. Plugins in that channel find the server
-  automatically.
+  automatically. It can list [several Valheim servers](#several-valheim-servers).
 - **Radio settings come from the server**, so everyone gets the same distances. Each player can override
   them locally.
 - **The effect** works on each speaker's voice before Mumble's 3D panning, so radio voices still come
@@ -59,6 +59,23 @@ Valheim server + mod ──TCP 47812, ~15×/s: every player's name, position, fa
    doesn't see the tag. The log then says `no Valheim server address found (… not downloaded yet …)`.
    Opening the description once (hover over the channel or click it) fixes it for that player for good,
    because Mumble caches it.
+
+### Several Valheim servers
+
+One Mumble channel can serve several Valheim servers, each running the mod. The plugin connects to all of
+them (up to 8) and uses the one your character is on, so switching servers needs no change in Mumble.
+
+- Same host and key: list the ports. `valheim-radio=vh.example.com:47812,47813,47814/yourkey`
+- Different hosts, same key: `valheim-radio=a.example.com:47812,b.example.com:47812/yourkey`
+- Different keys: one tag per key, separated by a space or line break.
+
+The ports are the mod's `Port` settings, not the game ports. Servers on the same machine need different
+ones. Each server also needs its own `Context`: if you copy a config file to another server, clear
+`Context` there and a new one is generated. The description size limit above still applies, so prefer
+the short form.
+
+Older plugin versions use only the first server. They can read the port list and separate tags, but not
+a list of different hosts in one tag.
 
 The mod doesn't need to be installed on clients, and vanilla clients can join.
 
@@ -102,7 +119,7 @@ Edits apply live.
 ```ini
 ;[server]
 ;address = vh.example.com:47812   ; instead of the channel tag
-;key = secret
+;key = secret                     ; several servers: address = host:47812,47813 or more address/key lines
 [player]
 name = Ragnar                    ; your character, if your Mumble name differs
 ;[radio]
@@ -140,7 +157,7 @@ mumble-plugin/tools/build_all.sh   # -> dist/valheim_radio.mumble_plugin (a path
 **Tests:** run `tests/run_tests.sh` (Linux). It covers:
 
 - the plugin end to end, with a fake Mumble API and a fake Valheim server: discovery, wrong key, name
-  matching and announcements, radio effect, unlinking;
+  matching and announcements, radio effect, unlinking, following a player between several servers;
 - a radio render;
 - the server mod's real C# serializer against the plugin's C++ parser.
 
@@ -151,7 +168,7 @@ mumble-plugin/tools/build_all.sh   # -> dist/valheim_radio.mumble_plugin (a path
 
 - **Listener direction** is the character's facing, not the camera: the server doesn't know the camera.
 - **Name matching:** non-ASCII letters match case-sensitively. Two players with the same character name
-  will be confused.
+  will be confused, also across servers if you list several.
 - **Positions lag** about 100–200 ms (client → server → plugin). That's fine for voice.
 - **Privacy:** positions of everyone on the server go to every plugin that knows the key. On PvP servers
   that is a potential radar.

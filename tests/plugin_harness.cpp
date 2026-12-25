@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <chrono>
 #include <string>
@@ -43,10 +44,28 @@ static std::vector<uint8_t> sent; static std::string sentId;
 static mumble_error_t f_send(mumble_plugin_id_t, mumble_connection_t, const mumble_userid_t*,size_t,const uint8_t*d,size_t len,const char*id){ sent.assign(d,d+len); sentId=id; return MUMBLE_STATUS_OK;}
 template<class T> T sym(void*h,const char*n){ void*p=dlsym(h,n); if(!p){printf("missing %s\n",n);exit(1);} return (T)p; }
 
+static MumbleAPI fakeApi(){
+  MumbleAPI api{}; api.log=f_log; api.getMumbleSetting_double=f_set; api.getActiveServerConnection=f_conn; api.isConnectionSynchronized=f_sync;
+  api.getLocalUserID=f_self; api.getChannelOfUser=f_chan; api.getUsersInChannel=f_users; api.freeMemory=f_free; api.sendData=f_send;
+  api.getUserName=f_uname; api.getChannelDescription=f_desc; api.getChannelName=f_cname; return api; }
+
 // ---- fake Valheim server ----
-static std::atomic<bool> srvStop{false}; static std::atomic<int> srvAuthed{0}, srvRejected{0};
-static void fakeServer(int lfd, std::string key){
-  while(!srvStop){
+struct P{std::string n; float x,y,z;};
+struct FakeServer {
+  std::string key, context; std::vector<P> players; // players: guarded by m
+  std::mutex m; std::atomic<bool> stop{false}; std::atomic<int> authed{0}, rejected{0};
+  int lfd=-1, port=0; std::thread t;
+  FakeServer(std::string k, std::string c, std::vector<P> p):key(k),context(c),players(p){
+    lfd=socket(AF_INET,SOCK_STREAM,0); int one=1; setsockopt(lfd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+    sockaddr_in sa{}; sa.sin_family=AF_INET; sa.sin_addr.s_addr=htonl(INADDR_LOOPBACK); bind(lfd,(sockaddr*)&sa,sizeof sa); listen(lfd,4);
+    socklen_t sl=sizeof sa; getsockname(lfd,(sockaddr*)&sa,&sl); port=ntohs(sa.sin_port); t=std::thread([this]{run();}); }
+  ~FakeServer(){ shutdown(); }
+  void set(std::vector<P> p){ std::lock_guard<std::mutex> l(m); players=p; }
+  void shutdown(){ stop=true; if(t.joinable()){ t.join(); close(lfd); } }
+  void run();
+};
+void FakeServer::run(){
+  while(!stop){
     fd_set fs; FD_ZERO(&fs); FD_SET(lfd,&fs); timeval tv{0,100000};
     if(select(lfd+1,&fs,0,0,&tv)<=0) continue;
     int c=accept(lfd,0,0); if(c<0) continue;
@@ -54,13 +73,13 @@ static void fakeServer(int lfd, std::string key){
     while(got<4){ int n=recv(c,buf+got,sizeof buf-got,0); if(n<=0)break; got+=n; }
     uint32_t len; memcpy(&len,buf,4); while(got<4+(int)len){ int n=recv(c,buf+got,sizeof buf-got,0); if(n<=0)break; got+=n; }
     vr::Reader r(buf+4,len); uint32_t m; uint16_t v; std::string k; r.get(m); r.get(v); r.str(k);
-    if(m!=vr::kHelloMagic || k!=key){ srvRejected++; close(c); continue; }
-    srvAuthed++;
-    while(!srvStop){
-      vr::Writer w; w.put(vr::kSnapshotMagic); w.put(vr::kVersion); w.put(uint16_t(0)); w.str("valheim-test");
+    if(m!=vr::kHelloMagic || k!=key){ rejected++; close(c); continue; }
+    authed++;
+    while(!stop){
+      vr::Writer w; w.put(vr::kSnapshotMagic); w.put(vr::kVersion); w.put(uint16_t(0)); w.str(context);
       float rf[7]={30,60,0.035f,4,1,0.7f,4}; for(float x:rf) w.put(x); uint8_t fl[4]={1,1,1,0}; for(auto b:fl) w.put(b);
-      struct P{const char*n; float x,y,z;}; P ps[]={{"Ragnar",10,31.6f,5},{"Bjorn",10,31.6f,10},{"Sigrid",10,31.6f,95},{"Astrid",-80,31.6f,5}};
-      w.put(uint16_t(4)); float dir[3]={0,0,1}; for(auto&p:ps){ w.str(p.n); float pos[3]={p.x,p.y,p.z}; w.vec3(pos); w.vec3(dir);} 
+      std::vector<P> ps; { std::lock_guard<std::mutex> l(this->m); ps=players; }
+      w.put(uint16_t(ps.size())); float dir[3]={0,0,1}; for(auto&p:ps){ w.str(p.n); float pos[3]={p.x,p.y,p.z}; w.vec3(pos); w.vec3(dir);}
       auto f=w.framed(); if(send(c,f.data(),f.size(),MSG_NOSIGNAL)<=0) break; std::this_thread::sleep_for(50ms);
     }
     close(c);
@@ -90,27 +109,35 @@ static double gainDb(bool(*audio)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_
   return 10*log10(eout/ein);
 }
 
-int main(int, char**argv){
-  printf("settings parsing:\n");
-  auto a=vr::parseAddress("play.example.com:47900/k3y"); CHECK(a && a->host=="play.example.com" && a->port==47900 && a->key=="k3y", "host:port/key");
-  a=vr::parseAddress("10.0.0.5"); CHECK(a && a->port==vr::kDefaultPort && a->key.empty(), "host only -> default port");
-  CHECK(!vr::parseAddress("host:99999"), "bad port rejected");
-  a=vr::findChannelTag("<p>Valheim crew</p><p>valheim-radio=vh.example.org:47812/abc</p>"); CHECK(a && a->host=="vh.example.org" && a->key=="abc", "tag inside HTML");
-  CHECK(!vr::findChannelTag("<p>nothing here</p>"), "no tag");
-  auto ini=vr::parseIni("[server]\naddress = 1.2.3.4:5000 ; comment\nkey=abc\n[player]\nname = Ragnar the Red\n[radio]\nstart=10\nsquelch=off\n");
-  CHECK(ini.server && ini.server->host=="1.2.3.4" && ini.server->port==5000 && ini.server->key=="abc", "ini server");
-  CHECK(ini.characterName=="Ragnar the Red" && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch, "ini player/radio");
-  CHECK(!vr::parseIni(vr::parseIni("").characterName).server, "empty ini");
+static bool logged(const std::string&s){ return std::any_of(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); }
+int multiServer(const char*lib);
 
-  int lfd=socket(AF_INET,SOCK_STREAM,0); int one=1; setsockopt(lfd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
-  sockaddr_in sa{}; sa.sin_family=AF_INET; sa.sin_addr.s_addr=htonl(INADDR_LOOPBACK); bind(lfd,(sockaddr*)&sa,sizeof sa); listen(lfd,4);
-  socklen_t sl=sizeof sa; getsockname(lfd,(sockaddr*)&sa,&sl); int port=ntohs(sa.sin_port);
-  std::thread srv(fakeServer,lfd,std::string("s3cret"));
+int main(int argc, char**argv){
+  if(argc>2 && std::string(argv[2])=="multi") return multiServer(argv[1]);
+  printf("settings parsing:\n");
+  using Eps=std::vector<vr::Endpoint>;
+  auto a=vr::parseAddresses("play.example.com:47900/k3y"); CHECK((a==Eps{{"play.example.com",47900,"k3y"}}), "host:port/key");
+  a=vr::parseAddresses("10.0.0.5"); CHECK((a==Eps{{"10.0.0.5",vr::kDefaultPort,""}}), "host only -> default port");
+  CHECK(vr::parseAddresses("host:99999").empty() && vr::parseAddresses("").empty(), "bad port rejected");
+  CHECK((vr::parseAddresses("h:1/a,b:2/c")==Eps{{"h",1,"a,b:2/c"}}), "commas and slashes in a key belong to the key");
+  CHECK((vr::parseAddresses("::1/k")==Eps{{"::1",vr::kDefaultPort,"k"}}), "IPv6 literal");
+  CHECK((vr::parseAddresses("h:1,2,3/k")==Eps{{"h",1,"k"},{"h",2,"k"},{"h",3,"k"}}), "several ports on one host");
+  CHECK((vr::parseAddresses("h,2,g:3,4,h:2,99999,/k")==Eps{{"h",vr::kDefaultPort,"k"},{"h",2,"k"},{"g",3,"k"},{"g",4,"k"}}), "several hosts; duplicate, bad and empty entries skipped");
+  a=vr::findChannelTags("<p>Valheim crew</p><p>valheim-radio=vh.example.org:47812/abc</p>"); CHECK((a==Eps{{"vh.example.org",47812,"abc"}}), "tag inside HTML");
+  a=vr::findChannelTags("<p>valheim-radio=h:1,2/a</p><p>valheim-radio=g:3/b</p>"); CHECK((a==Eps{{"h",1,"a"},{"h",2,"a"},{"g",3,"b"}}), "several tags");
+  CHECK(vr::findChannelTags("<p>nothing here</p>").empty(), "no tag");
+  auto ini=vr::parseIni("[server]\naddress = 1.2.3.4:5000 ; comment\nkey=abc\n[player]\nname = Ragnar the Red\n[radio]\nstart=10\nsquelch=off\n");
+  CHECK((ini.servers==Eps{{"1.2.3.4",5000,"abc"}}), "ini server");
+  CHECK((vr::parseIni("[server]\nkey=k\naddress=h:1\n").servers==Eps{{"h",1,"k"}}) && (vr::parseIni("[server]\naddress=h:1/x\nkey=k\n").servers==Eps{{"h",1,"k"}}), "ini key before address, key line over inline key");
+  CHECK((vr::parseIni("[server]\naddress=h:1,2\nkey=k\n").servers==Eps{{"h",1,"k"},{"h",2,"k"}}), "ini several servers, one key");
+  CHECK((vr::parseIni("[server]\naddress=h:1\nkey=a\naddress=g:2\nkey=b\n").servers==Eps{{"h",1,"a"},{"g",2,"b"}}), "ini several servers, own keys");
+  CHECK(ini.characterName=="Ragnar the Red" && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch, "ini player/radio");
+  CHECK(vr::parseIni("").servers.empty(), "empty ini");
+
+  FakeServer srv("s3cret","valheim-test",{{"Ragnar",10,31.6f,5},{"Bjorn",10,31.6f,10},{"Sigrid",10,31.6f,95},{"Astrid",-80,31.6f,5}}); int port=srv.port;
 
   void*h=dlopen(argv[1],RTLD_NOW); if(!h){printf("%s\n",dlerror());return 1;}
-  MumbleAPI api{}; api.log=f_log; api.getMumbleSetting_double=f_set; api.getActiveServerConnection=f_conn; api.isConnectionSynchronized=f_sync;
-  api.getLocalUserID=f_self; api.getChannelOfUser=f_chan; api.getUsersInChannel=f_users; api.freeMemory=f_free; api.sendData=f_send;
-  api.getUserName=f_uname; api.getChannelDescription=f_desc; api.getChannelName=f_cname;
+  MumbleAPI api=fakeApi();
   g_desc = ""; // long description, not downloaded yet
   sym<void(*)(void*)>(h,"mumble_registerAPIFunctions")(&api);
   auto initPD=sym<uint8_t(*)(const char*const*,const uint64_t*,size_t)>(h,"mumble_initPositionalData");
@@ -127,13 +154,13 @@ int main(int, char**argv){
   printf("plugin, wrong key in channel description:\n");
   g_desc = "<p>Our server. valheim-radio=127.0.0.1:" + std::to_string(port) + "/wrongkey</p>";
   std::this_thread::sleep_for(1500ms);
-  CHECK(srvRejected>0 && srvAuthed==0, "server rejected wrong key");
+  CHECK(srv.rejected>0 && srv.authed==0, "server rejected wrong key");
   CHECK(initPD(0,0,0)==MUMBLE_PDEC_ERROR_TEMP, "not linked");
 
   printf("plugin, correct key (description edited while running):\n");
   g_desc = "<p>Our server. valheim-radio=127.0.0.1:" + std::to_string(port) + "/s3cret</p>";
   std::this_thread::sleep_for(4500ms);
-  CHECK(srvAuthed==1, "connected with key");
+  CHECK(srv.authed==1, "connected with key");
   CHECK(initPD(0,0,0)==MUMBLE_PDEC_OK, "linked (Mumble name 'Ragnar' found in game)");
   float ap[3],ad[3],ax[3],cp[3],cd[3],cx[3]; const char*ctx,*id;
   bool ok=fetch(ap,ad,ax,cp,cd,cx,&ctx,&id);
@@ -150,9 +177,59 @@ int main(int, char**argv){
   CHECK(!recvData(1,4,(const uint8_t*)"x",1,"other-plugin"), "foreign plugin data ignored");
 
   printf("server goes away:\n");
-  srvStop=true; srv.join(); close(lfd);
+  srv.shutdown();
   std::this_thread::sleep_for(3500ms);
   CHECK(initPD(0,0,0)==MUMBLE_PDEC_ERROR_TEMP && !fetch(ap,ad,ax,cp,cd,cx,&ctx,&id), "unlinked after snapshots stop");
+  sym<void(*)()>(h,"mumble_shutdown")();
+  printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
+  return fails!=0;
+}
+
+// Several Valheim servers in one channel description: the plugin follows the player between them.
+int multiServer(const char*lib){
+  const P me{"Ragnar",0,30,0}, meB{"Ragnar",500,30,0}, bjorn{"Bjorn",0,30,90}, sigrid{"Sigrid",500,30,90};
+  FakeServer A("k1","ctx-a",{me,bjorn}), B("k1","ctx-b",{sigrid}), C("k2","ctx-c",{});
+  int dead; { FakeServer d("","",{}); dead=d.port; } // nothing listens here any more
+  auto tagAB="valheim-radio=127.0.0.1:"+std::to_string(dead)+","+std::to_string(A.port)+","+std::to_string(B.port)+"/k1";
+  g_desc="<p>"+tagAB+"</p><p>valheim-radio=127.0.0.1:"+std::to_string(C.port)+"/k2</p>";
+
+  void*h=dlopen(lib,RTLD_NOW); if(!h){printf("%s\n",dlerror());return 1;}
+  MumbleAPI api=fakeApi();
+  sym<void(*)(void*)>(h,"mumble_registerAPIFunctions")(&api);
+  auto fetch=sym<bool(*)(float*,float*,float*,float*,float*,float*,const char**,const char**)>(h,"mumble_fetchPositionalData");
+  auto audio=sym<bool(*)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_userid_t)>(h,"mumble_onAudioSourceFetched");
+  auto context=[&]{ float v[6][3]; const char*c,*id; return fetch(v[0],v[1],v[2],v[3],v[4],v[5],&c,&id) ? std::string(c) : std::string("-"); };
+  auto becomes=[&](const std::string&want){ for(int i=0;i<100;i++){ if(context()==want) return true; std::this_thread::sleep_for(50ms); } return false; };
+  bool mod;
+
+  printf("several servers:\n");
+  sym<mumble_error_t(*)(mumble_plugin_id_t)>(h,"mumble_init")(7);
+  CHECK(becomes("ctx-a"), "found on server A (listed after one that is down)");
+  std::this_thread::sleep_for(500ms);
+  CHECK(A.authed==1 && B.authed==1 && C.authed==1 && A.rejected+B.rejected+C.rejected==0, "connected to all, each with its own key");
+  gainDb(audio,2,&mod); CHECK(mod, "Bjorn, 90 m away on the same server: radio");
+  gainDb(audio,3,&mod); CHECK(!mod, "Sigrid, on another server: untouched");
+
+  B.set({meB,sigrid}); // A still lists us, as after a crash
+  CHECK(becomes("ctx-b"), "joined B: the server joined last wins");
+  gainDb(audio,3,&mod); CHECK(mod, "Sigrid, now on the same server: radio");
+  A.set({bjorn}); std::this_thread::sleep_for(300ms);
+  CHECK(context()=="ctx-b", "stays on B when A drops us");
+  A.shutdown(); std::this_thread::sleep_for(500ms);
+  CHECK(context()=="ctx-b", "stays on B when A goes down");
+
+  B.set({sigrid}); CHECK(becomes("-"), "left B: unlinked");
+  C.set({me}); CHECK(becomes("ctx-c"), "joined C (own tag and key)");
+  g_desc="<p>"+tagAB+"</p>"; CHECK(becomes("-"), "C removed from the description: unlinked");
+  std::this_thread::sleep_for(500ms);
+  CHECK(B.authed==1, "B stayed connected through the edit");
+  CHECK(!logged("same Context"), "no context warning for different contexts");
+
+  FakeServer D("k1","ctx-d",{}), E("k1","ctx-d",{});
+  g_desc="<p>valheim-radio=127.0.0.1:"+std::to_string(D.port)+","+std::to_string(E.port)+"/k1</p>";
+  std::this_thread::sleep_for(4s);
+  CHECK(logged("use the same Context"), "warns about servers sharing a context");
+
   sym<void(*)()>(h,"mumble_shutdown")();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
   return fails!=0;

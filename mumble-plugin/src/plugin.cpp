@@ -6,7 +6,8 @@
 // character name, or an override in the ini that is announced to the other plugins).
 //
 // Threads:
-//   * net thread    – TCP connection to the Valheim server mod, parses snapshots.
+//   * net thread    – starts and stops one connection thread per configured Valheim server.
+//   * connection threads – TCP connection to one server mod, parses its snapshots.
 //   * worker thread – Mumble API calls (user names, channel description, settings, name announcements).
 //                     API calls from here block, but time out after 800 ms inside Mumble -> no deadlock.
 //   * Mumble audio threads – fetchPositionalData (input+output), onAudioSourceFetched (output).
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -89,16 +91,27 @@ MumbleAPI g_api;
 mumble_plugin_id_t g_id = 0;
 bool g_apiValid         = false;
 
-// ---- latest snapshot from the Valheim server (written by net thread) ----
+// ---- latest snapshot from each Valheim server (written by its connection thread) ----
 struct SnapshotState {
 	std::string context;
 	vr::RadioConfig radio;
 	std::unordered_map< std::string, vr::PlayerPose > players; // key: normalized character name
 	Clock::time_point time;
 	bool valid = false;
+	// The name we were found under in the last snapshot (empty: not on this server), and since when.
+	// Kept while the connection is down, so a reconnect doesn't look like us joining again.
+	std::string selfName;
+	Clock::time_point selfSince;
 };
-std::mutex g_snapMtx;
-SnapshotState g_snap;
+struct Connection {
+	explicit Connection(const vr::Endpoint &e) : ep(e) {}
+	const vr::Endpoint ep;
+	std::atomic< bool > stop{ false }, done{ false };
+	std::thread thread;
+	SnapshotState snap; // guarded by g_snapMtx
+};
+std::mutex g_snapMtx;                                      // may be held while taking g_idMtx, never the reverse
+std::vector< std::shared_ptr< Connection > > g_connections; // guarded by g_snapMtx
 
 // ---- identities and settings (written by worker / main thread) ----
 struct Identity {
@@ -107,7 +120,7 @@ struct Identity {
 	std::unordered_map< mumble_userid_t, std::string > mumbleNames; // normalized Mumble names
 	std::unordered_map< mumble_userid_t, std::string > announced;   // normalized announced character names
 	vr::RadioOverrides overrides;
-	vr::Endpoint endpoint; // effective server endpoint
+	std::vector< vr::Endpoint > endpoints; // effective servers
 };
 std::mutex g_idMtx;
 Identity g_ident;
@@ -162,8 +175,28 @@ void queueLog(std::string msg) {
 	g_logQueue.push_back(std::move(msg));
 }
 
-bool snapFresh(Clock::time_point now) {
-	return g_snap.valid && now - g_snap.time < kSnapshotTimeout;
+bool snapFresh(const SnapshotState &snap, Clock::time_point now) {
+	return snap.valid && now - snap.time < kSnapshotTimeout;
+}
+
+std::string addrLabel(const vr::Endpoint &ep) {
+	return ep.host + ":" + std::to_string(ep.port);
+}
+
+// The server the local player is on, or null. A server that lost our connection may list us for a
+// while after we joined another one, so the server we appeared on last wins. Caller holds g_snapMtx.
+const Connection *activeConnection(Clock::time_point now, const std::string &me) {
+	const Connection *best = nullptr;
+	if (me.empty()) {
+		return best;
+	}
+	for (const auto &c : g_connections) {
+		if (snapFresh(c->snap, now) && c->snap.players.count(me) != 0
+			&& (!best || c->snap.selfSince > best->snap.selfSince)) {
+			best = c.get();
+		}
+	}
+	return best;
 }
 
 // Mirrors AudioOutput::calcGain()'s distance term so we can undo it for radio voices.
@@ -208,7 +241,8 @@ std::string addrToString(const addrinfo *ai) {
 // Tries every address the host resolves to (IPv6 and IPv4), starting with the one at index
 // `rotate` (modulo the count). `used` gets the address that worked; `detail` lists each
 // address's outcome for the log when none did.
-socket_t connectTcp(const vr::Endpoint &ep, size_t rotate, std::string &used, std::string &detail) {
+socket_t connectTcp(const vr::Endpoint &ep, size_t rotate, const std::atomic< bool > &stop, std::string &used,
+					std::string &detail) {
 	used.clear();
 	detail.clear();
 	addrinfo hints{};
@@ -225,7 +259,7 @@ socket_t connectTcp(const vr::Endpoint &ep, size_t rotate, std::string &used, st
 		addrs.push_back(ai);
 	}
 	socket_t result = kBadSocket;
-	for (size_t i = 0; i < addrs.size() && result == kBadSocket && !g_stop.load(); ++i) {
+	for (size_t i = 0; i < addrs.size() && result == kBadSocket && !stop.load(); ++i) {
 		addrinfo *ai = addrs[(rotate + i) % addrs.size()];
 		const std::string name = addrToString(ai);
 		socket_t s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -282,22 +316,35 @@ bool sendAll(socket_t s, const std::vector< uint8_t > &data) {
 	return true;
 }
 
-void storeSnapshot(vr::Snapshot &&snap) {
+void storeSnapshot(SnapshotState &state, vr::Snapshot &&snap) {
 	std::unordered_map< std::string, vr::PlayerPose > players;
 	for (auto &p : snap.players) {
 		players[vr::normalizeName(p.name)] = p.pose;
 	}
+	std::string me;
+	{
+		std::lock_guard< std::mutex > lock(g_idMtx);
+		me = g_ident.myName;
+	}
+	if (players.count(me) == 0) {
+		me.clear();
+	}
 	std::lock_guard< std::mutex > lock(g_snapMtx);
-	g_snap.context = std::move(snap.context);
-	g_snap.radio   = snap.radio;
-	g_snap.players = std::move(players);
-	g_snap.time    = Clock::now();
-	g_snap.valid   = true;
+	state.context = std::move(snap.context);
+	state.radio   = snap.radio;
+	state.players = std::move(players);
+	state.time    = Clock::now();
+	state.valid   = true;
+	if (me != state.selfName) {
+		state.selfName  = me;
+		state.selfSince = state.time;
+	}
 }
 
-void netLoop() {
+// Keeps one server connected until conn.stop is set.
+void connectionLoop(Connection &conn) {
+	const vr::Endpoint &current = conn.ep;
 	socket_t s = kBadSocket;
-	vr::Endpoint current;
 	std::vector< uint8_t > rx;
 	auto nextAttempt = Clock::now();
 	std::string lastError;
@@ -310,31 +357,21 @@ void netLoop() {
 		if (s != kBadSocket) {
 			closeSocket(s);
 			s = kBadSocket;
-			queueLog("disconnected from " + current.host + ":" + std::to_string(current.port) + " via " + usedAddr + " ("
-					 + why + ")");
+			queueLog("disconnected from " + addrLabel(current) + " via " + usedAddr + " (" + why + ")");
 		}
 		std::lock_guard< std::mutex > lock(g_snapMtx);
-		g_snap.valid = false;
+		conn.snap.valid = false;
 	};
 
-	while (!g_stop.load()) {
-		vr::Endpoint want;
-		{
-			std::lock_guard< std::mutex > lock(g_idMtx);
-			want = g_ident.endpoint;
-		}
-		if (s != kBadSocket && want != current) {
-			disconnect("server address changed");
-		}
+	while (!conn.stop.load()) {
 		if (s == kBadSocket) {
-			if (!want.valid() || Clock::now() < nextAttempt) {
+			if (Clock::now() < nextAttempt) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(200));
 				continue;
 			}
-			current     = want;
 			nextAttempt = Clock::now() + kReconnectDelay;
 			std::string detail;
-			s = connectTcp(current, rotate, usedAddr, detail);
+			s = connectTcp(current, rotate, conn.stop, usedAddr, detail);
 			if (s != kBadSocket && !sendAll(s, vr::makeHello(current.key))) {
 				closeSocket(s);
 				s      = kBadSocket;
@@ -342,9 +379,8 @@ void netLoop() {
 				++rotate;
 			}
 			if (s == kBadSocket) {
-				const std::string err = "cannot reach Valheim server at " + current.host + ":" + std::to_string(current.port)
-										+ " (" + detail + ")";
-				if (err != lastError) {
+				const std::string err = "cannot reach Valheim server at " + addrLabel(current) + " (" + detail + ")";
+				if (err != lastError && !conn.stop.load()) {
 					queueLog(err + " (retrying)");
 					lastError = err;
 				}
@@ -353,7 +389,7 @@ void netLoop() {
 			lastError.clear();
 			rx.clear();
 			gotData = false;
-			queueLog("connected to Valheim server " + current.host + ":" + std::to_string(current.port) + " via " + usedAddr);
+			queueLog("connected to Valheim server " + addrLabel(current) + " via " + usedAddr);
 		}
 
 		const int n = static_cast< int >(recv(s, reinterpret_cast< char * >(buf), sizeof(buf), 0));
@@ -391,14 +427,79 @@ void netLoop() {
 			}
 			vr::Snapshot snap;
 			if (vr::parseSnapshot(rx.data() + off + 4, len, snap)) {
-				storeSnapshot(std::move(snap));
+				storeSnapshot(conn.snap, std::move(snap));
 			}
 			off += 4 + len;
 		}
 		rx.erase(rx.begin(), rx.begin() + static_cast< std::ptrdiff_t >(std::min(off, rx.size())));
 	}
-	if (s != kBadSocket) {
+	if (s != kBadSocket && !g_stop.load()) {
+		disconnect("server address changed");
+	} else if (s != kBadSocket) {
 		closeSocket(s);
+	}
+	conn.done = true;
+}
+
+// Matches the running connections to the configured servers.
+void netLoop() {
+	std::vector< std::shared_ptr< Connection > > active, retired;
+	std::vector< vr::Endpoint > current;
+	while (!g_stop.load()) {
+		std::vector< vr::Endpoint > want;
+		{
+			std::lock_guard< std::mutex > lock(g_idMtx);
+			want = g_ident.endpoints;
+		}
+		if (want != current) {
+			current = want;
+			std::vector< std::shared_ptr< Connection > > next;
+			for (const vr::Endpoint &ep : want) {
+				auto it = std::find_if(active.begin(), active.end(), [&](const auto &c) { return c && c->ep == ep; });
+				if (it != active.end()) {
+					next.push_back(std::move(*it)); // unchanged: keep it connected
+				} else {
+					next.push_back(std::make_shared< Connection >(ep));
+				}
+			}
+			for (auto &c : active) {
+				if (c) {
+					c->stop = true;
+					retired.push_back(std::move(c));
+				}
+			}
+			active = std::move(next);
+			{
+				std::lock_guard< std::mutex > lock(g_snapMtx);
+				g_connections = active;
+			}
+			for (auto &c : active) {
+				if (!c->thread.joinable()) {
+					c->thread = std::thread([conn = c.get()] { connectionLoop(*conn); });
+				}
+			}
+		}
+		// A retired connection may still be busy connecting: don't hold up the others for it.
+		for (auto it = retired.begin(); it != retired.end();) {
+			if ((*it)->done.load()) {
+				(*it)->thread.join();
+				it = retired.erase(it);
+			} else {
+				++it;
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	{
+		std::lock_guard< std::mutex > lock(g_snapMtx);
+		g_connections.clear();
+	}
+	retired.insert(retired.end(), active.begin(), active.end());
+	for (auto &c : retired) {
+		c->stop = true;
+	}
+	for (auto &c : retired) {
+		c->thread.join();
 	}
 }
 
@@ -422,8 +523,8 @@ std::string apiUserName(mumble_connection_t conn, mumble_userid_t uid) {
 	return takeString(name);
 }
 
-// Looks for the tag in a channel's description. `status` describes what was found, for the log.
-std::optional< vr::Endpoint > apiChannelTag(mumble_connection_t conn, mumble_channelid_t channel, std::string &status) {
+// Looks for tags in a channel's description. `status` describes what was found, for the log.
+std::vector< vr::Endpoint > apiChannelTags(mumble_connection_t conn, mumble_channelid_t channel, std::string &status) {
 	std::string name;
 	const char *n = nullptr;
 	if (g_api.getChannelName(g_id, conn, channel, &n) == MUMBLE_STATUS_OK) {
@@ -433,16 +534,16 @@ std::optional< vr::Endpoint > apiChannelTag(mumble_connection_t conn, mumble_cha
 	const char *desc = nullptr;
 	if (g_api.getChannelDescription(g_id, conn, channel, &desc) != MUMBLE_STATUS_OK) {
 		status = label + ": description not available";
-		return std::nullopt;
+		return {};
 	}
 	const std::string text = takeString(desc);
-	auto tag               = vr::findChannelTag(text);
+	auto tags              = vr::findChannelTags(text);
 	if (text.empty()) {
 		status = label + ": description empty or not downloaded yet";
-	} else if (!tag) {
+	} else if (tags.empty()) {
 		status = label + ": description has no valid valheim-radio= tag";
 	}
-	return tag;
+	return tags;
 }
 
 void refreshPaSettings() {
@@ -475,11 +576,21 @@ void checkPaSettings(const vr::RadioOverrides &overrides) {
 	}
 	vr::RadioConfig cfg;
 	{
+		std::string me;
+		{
+			std::lock_guard< std::mutex > lock(g_idMtx);
+			me = g_ident.myName;
+		}
+		const auto now = Clock::now();
 		std::lock_guard< std::mutex > lock(g_snapMtx);
-		if (!snapFresh(Clock::now())) {
+		const Connection *server = activeConnection(now, me);
+		if (!server && g_connections.size() == 1 && snapFresh(g_connections[0]->snap, now)) {
+			server = g_connections[0].get(); // the only server: no need to wait until we're in the game
+		}
+		if (!server) {
 			return;
 		}
-		cfg = g_snap.radio;
+		cfg = server->snap.radio;
 	}
 	overrides.applyTo(cfg);
 	if (!pa.valid || !cfg.enabled) {
@@ -508,6 +619,31 @@ void checkPaSettings(const vr::RadioOverrides &overrides) {
 	}
 }
 
+// Warns if two servers use the same context: Mumble would then place players on different servers in
+// one world. Happens when a server's config file is copied to another server.
+void checkContexts() {
+	static std::string last;
+	std::string msg;
+	{
+		std::lock_guard< std::mutex > lock(g_snapMtx);
+		const auto now = Clock::now();
+		for (size_t i = 0; i < g_connections.size(); ++i) {
+			for (size_t j = i + 1; j < g_connections.size() && msg.empty(); ++j) {
+				const Connection &a = *g_connections[i], &b = *g_connections[j];
+				if (snapFresh(a.snap, now) && snapFresh(b.snap, now) && a.snap.context == b.snap.context) {
+					msg = "WARNING: the Valheim servers " + addrLabel(a.ep) + " and " + addrLabel(b.ep)
+						  + " use the same Context. Clear \"Context\" in one server mod's config and restart that "
+							"server, or players on different servers hear each other in 3D";
+				}
+			}
+		}
+	}
+	if (!msg.empty() && msg != last) {
+		last = msg;
+		logMsg(msg);
+	}
+}
+
 struct MumbleView {
 	bool connected = false;
 	mumble_connection_t conn{};
@@ -515,7 +651,7 @@ struct MumbleView {
 	std::string selfName;
 	std::vector< mumble_userid_t > others;
 	std::unordered_map< mumble_userid_t, std::string > names;
-	std::optional< vr::Endpoint > tag;
+	std::vector< vr::Endpoint > tags;
 	std::string tagStatus; // why no tag was found
 };
 
@@ -548,10 +684,10 @@ MumbleView readMumble() {
 		v.names[uid] = vr::normalizeName(apiUserName(v.conn, uid));
 	}
 	std::string status;
-	v.tag = apiChannelTag(v.conn, channel, status);
+	v.tags = apiChannelTags(v.conn, channel, status);
 	v.tagStatus = status;
-	if (!v.tag && channel != 0) {
-		v.tag = apiChannelTag(v.conn, 0, status); // root channel
+	if (v.tags.empty() && channel != 0) {
+		v.tags = apiChannelTags(v.conn, 0, status); // root channel
 		v.tagStatus += "; " + status;
 	}
 	return v;
@@ -561,7 +697,7 @@ void workerLoop() {
 	vr::SettingsFile file;
 	vr::LocalSettings local;
 	auto nextMumble = Clock::now(), nextSettings = Clock::now(), nextAnnounce = Clock::now();
-	bool wasLinked = false;
+	std::string linkedTo; // address of the server we were last found on, empty if none
 	std::string lastNoServer;
 	MumbleView view;
 
@@ -584,21 +720,22 @@ void workerLoop() {
 			refreshPaSettings();
 			settingsChanged = file.poll(local);
 			checkPaSettings(local.radio);
+			checkContexts();
 		}
 		if (now >= nextMumble || settingsChanged) {
 			nextMumble = now + kMumbleInterval;
 			view       = readMumble();
 
 			const std::string display = !local.characterName.empty() ? local.characterName : view.selfName;
-			vr::Endpoint ep;
-			if (local.server) {
-				ep = *local.server;
-			} else if (view.connected && view.tag) {
-				ep = *view.tag;
+			std::vector< vr::Endpoint > servers;
+			if (!local.servers.empty()) {
+				servers = local.servers;
+			} else if (view.connected) {
+				servers = view.tags;
 			}
 			// Say why we're not connecting, instead of staying silent.
 			std::string noServer;
-			if (view.connected && !ep.valid()) {
+			if (view.connected && servers.empty()) {
 				noServer = "no Valheim server address found (" + view.tagStatus
 						   + "). Mumble only sends channel descriptions longer than about 128 bytes (HTML "
 							 "included) once you open them: keep the description short, open it once, or set "
@@ -611,11 +748,15 @@ void workerLoop() {
 				lastNoServer = noServer;
 			}
 			std::lock_guard< std::mutex > lock(g_idMtx);
-			if (ep != g_ident.endpoint && ep.valid()) {
-				queueLog(std::string("using Valheim server ") + ep.host + ":" + std::to_string(ep.port)
-						 + (local.server ? " (from valheim_radio.ini)" : " (from channel description)"));
+			if (servers != g_ident.endpoints && !servers.empty()) {
+				std::string list;
+				for (const vr::Endpoint &ep : servers) {
+					list += (list.empty() ? "" : ", ") + addrLabel(ep);
+				}
+				queueLog((servers.size() == 1 ? "using Valheim server " : "using whichever Valheim server you are on: ")
+						 + list + (!local.servers.empty() ? " (from valheim_radio.ini)" : " (from channel description)"));
 			}
-			g_ident.endpoint      = ep;
+			g_ident.endpoints     = std::move(servers);
 			g_ident.myDisplayName = display;
 			g_ident.myName        = vr::normalizeName(display);
 			g_ident.mumbleNames   = view.names;
@@ -633,41 +774,43 @@ void workerLoop() {
 						   vr::kNameDataID);
 		}
 
-		bool linked = false;
-		std::string me;
+		std::string server, me;
+		bool several = false;
 		{
 			std::lock_guard< std::mutex > lock(g_idMtx);
 			me = g_ident.myName;
 		}
 		{
 			std::lock_guard< std::mutex > lock(g_snapMtx);
-			linked = snapFresh(now) && g_snap.players.count(me) != 0;
+			several = g_connections.size() > 1;
+			if (const Connection *c = activeConnection(Clock::now(), me)) {
+				server = addrLabel(c->ep);
+			}
 		}
-		if (linked != wasLinked) {
-			logMsg(linked ? "found you (\"" + me + "\") in the game - positional audio active"
-						  : "you are not in the game (or your character name differs from your Mumble name - "
+		if (server != linkedTo) {
+			logMsg(!server.empty() ? "found you (\"" + me + "\") in the game" + (several ? " on " + server : "")
+										 + " - positional audio active"
+								   : "you are not in the game (or your character name differs from your Mumble name - "
 							"set it in valheim_radio.ini)");
-			wasLinked = linked;
+			linkedTo = server;
 		}
 	}
 }
 
-// Looks up the local player's pose. Caller holds g_snapMtx.
-bool findSelf(Clock::time_point now, vr::PlayerPose &out) {
-	if (!snapFresh(now)) {
-		return false;
-	}
+// Looks up the local player's pose; returns the snapshot of the server they're on, or null.
+// Caller holds g_snapMtx.
+const SnapshotState *findSelf(Clock::time_point now, vr::PlayerPose &out) {
 	std::string me;
 	{
 		std::lock_guard< std::mutex > lock(g_idMtx);
 		me = g_ident.myName;
 	}
-	auto it = g_snap.players.find(me);
-	if (me.empty() || it == g_snap.players.end()) {
-		return false;
+	const Connection *c = activeConnection(now, me);
+	if (!c) {
+		return nullptr;
 	}
-	out = it->second;
-	return true;
+	out = c->snap.players.at(me);
+	return &c->snap;
 }
 
 // Audio thread: once per speaker, after ~3 s of talking, logs how much audio Mumble hands us per second
@@ -726,7 +869,7 @@ void reportSpeaker(mumble_userid_t uid, const std::string &name, bool matched, f
 	char buf[96];
 	std::snprintf(buf, sizeof(buf), "%.0f m away", distance);
 	if (next == 1) {
-		queueLog("hearing Mumble user \"" + name + "\" but no game character has that name - no radio effect for "
+		queueLog("hearing Mumble user \"" + name + "\" but no game character on your server has that name - no radio effect for "
 				 "them (their character name must equal their Mumble name, or they set it in their valheim_radio.ini)");
 	} else if (next == 2) {
 		queueLog("hearing \"" + name + "\", " + buf + " - direct voice");
@@ -773,8 +916,6 @@ void mumble_shutdown() {
 #ifdef _WIN32
 	WSACleanup();
 #endif
-	std::lock_guard< std::mutex > lock(g_snapMtx);
-	g_snap.valid = false;
 }
 
 MumbleStringWrapper mumble_getName() { return wrap("Valheim"); }
@@ -784,7 +925,7 @@ MumbleStringWrapper mumble_getDescription() {
 				"Players beyond a configurable distance sound like they are talking over a radio.");
 }
 mumble_version_t mumble_getAPIVersion() { return MUMBLE_PLUGIN_API_VERSION; }
-mumble_version_t mumble_getVersion() { return { 2, 0, 0 }; }
+mumble_version_t mumble_getVersion() { return { 2, 1, 0 }; }
 
 void mumble_registerAPIFunctions(void *apiStruct) {
 	g_api      = MUMBLE_API_CAST(apiStruct);
@@ -811,7 +952,8 @@ bool mumble_fetchPositionalData(float *avatarPos, float *avatarDir, float *avata
 								float *cameraDir, float *cameraAxis, const char **context, const char **identity) {
 	std::lock_guard< std::mutex > lock(g_snapMtx);
 	vr::PlayerPose me;
-	if (!findSelf(Clock::now(), me)) {
+	const SnapshotState *snap = findSelf(Clock::now(), me);
+	if (!snap) {
 		for (float *v : { avatarPos, avatarDir, avatarAxis, cameraPos, cameraDir, cameraAxis }) {
 			v[0] = v[1] = v[2] = 0.f;
 		}
@@ -829,7 +971,7 @@ bool mumble_fetchPositionalData(float *avatarPos, float *avatarDir, float *avata
 	std::memcpy(cameraPos, me.pos, 12);
 	std::memcpy(cameraDir, me.dir, 12);
 	std::memcpy(cameraAxis, up, 12);
-	g_ctxOut = g_snap.context;
+	g_ctxOut = snap->context;
 	{
 		std::lock_guard< std::mutex > idLock(g_idMtx);
 		g_idOut = g_ident.myDisplayName;
@@ -907,14 +1049,15 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	{
 		std::lock_guard< std::mutex > lock(g_snapMtx);
 		vr::PlayerPose me;
-		if (!findSelf(now, me)) {
+		const SnapshotState *snap = findSelf(now, me);
+		if (!snap) {
 			g_lookahead.erase(userID);
 			return false;
 		}
-		cfg = g_snap.radio;
+		cfg = snap->radio;
 		overrides.applyTo(cfg);
-		auto it = speakerName.empty() ? g_snap.players.end() : g_snap.players.find(speakerName);
-		if (it != g_snap.players.end()) {
+		auto it = speakerName.empty() ? snap->players.end() : snap->players.find(speakerName);
+		if (it != snap->players.end()) {
 			const float dx = it->second.pos[0] - me.pos[0];
 			const float dy = it->second.pos[1] - me.pos[1];
 			const float dz = it->second.pos[2] - me.pos[2];

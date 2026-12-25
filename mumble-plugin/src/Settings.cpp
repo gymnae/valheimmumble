@@ -1,5 +1,6 @@
 #include "Settings.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -46,6 +47,11 @@ namespace {
 [server]
 ; address = play.example.com:47812
 ; key =
+;
+; Several servers: the plugin connects to all of them and uses the one you are
+; playing on. Separate them with commas (a number alone is another port on the
+; same host), or repeat the address and key lines if the keys differ.
+; address = play.example.com:47812,47813,other.example.com:47812
 
 [player]
 ; Your Valheim character name, only needed if your Mumble name is different.
@@ -107,48 +113,83 @@ void RadioOverrides::applyTo(RadioConfig &c) const {
 	if (maxBoost) c.maxBoost = *maxBoost;
 }
 
-std::optional< Endpoint > parseAddress(const std::string &text) {
+namespace {
+
+	// "host" or "host:port", without the key.
+	std::optional< Endpoint > parseHostPort(std::string s) {
+		Endpoint ep;
+		const size_t colon = s.rfind(':');
+		if (colon != std::string::npos && s.find(':') == colon) { // exactly one ':' -> host:port (no IPv6)
+			const long port = std::strtol(s.c_str() + colon + 1, nullptr, 10);
+			if (port <= 0 || port > 65535) {
+				return std::nullopt;
+			}
+			ep.port = static_cast< uint16_t >(port);
+			s       = s.substr(0, colon);
+		}
+		ep.host = s;
+		if (!ep.valid()) {
+			return std::nullopt;
+		}
+		return ep;
+	}
+
+	// Appends the servers that aren't in the list yet.
+	void addServers(std::vector< Endpoint > &list, const std::vector< Endpoint > &more) {
+		for (const Endpoint &ep : more) {
+			const bool known = std::any_of(list.begin(), list.end(), [&](const Endpoint &o) {
+				return o.host == ep.host && o.port == ep.port;
+			});
+			if (!known && list.size() < kMaxServers) {
+				list.push_back(ep);
+			}
+		}
+	}
+
+} // namespace
+
+std::vector< Endpoint > parseAddresses(const std::string &text) {
 	std::string s = trim(text);
 	if (s.rfind("valheim-radio://", 0) == 0) {
 		s = s.substr(16);
 	}
-	Endpoint ep;
+	std::string key;
 	const size_t slash = s.find('/');
 	if (slash != std::string::npos) {
-		ep.key = s.substr(slash + 1);
-		s      = s.substr(0, slash);
+		key = s.substr(slash + 1);
+		s   = s.substr(0, slash);
 	}
-	const size_t colon = s.rfind(':');
-	if (colon != std::string::npos && s.find(':') == colon) { // exactly one ':' -> host:port (no IPv6)
-		const long port = std::strtol(s.c_str() + colon + 1, nullptr, 10);
-		if (port <= 0 || port > 65535) {
-			return std::nullopt;
+	std::vector< Endpoint > out;
+	std::string host; // the last host named, for bare ports
+	std::istringstream items(s);
+	std::string item;
+	while (std::getline(items, item, ',')) {
+		item = trim(item);
+		if (!host.empty() && !item.empty() && item.find_first_not_of("0123456789") == std::string::npos) {
+			item = host + ":" + item;
+		} else {
+			const size_t colon = item.rfind(':');
+			host = item.substr(0, item.find(':') == colon ? colon : std::string::npos);
 		}
-		ep.port = static_cast< uint16_t >(port);
-		s       = s.substr(0, colon);
+		if (auto ep = parseHostPort(item)) {
+			ep->key = key;
+			addServers(out, { *ep });
+		}
 	}
-	ep.host = s;
-	if (!ep.valid()) {
-		return std::nullopt;
-	}
-	return ep;
+	return out;
 }
 
-std::optional< Endpoint > findChannelTag(const std::string &description) {
+std::vector< Endpoint > findChannelTags(const std::string &description) {
 	static const std::string tag = "valheim-radio=";
-	const size_t pos = description.find(tag);
-	if (pos == std::string::npos) {
-		return std::nullopt;
+	std::vector< Endpoint > out;
+	size_t pos = 0;
+	while ((pos = description.find(tag, pos)) != std::string::npos) {
+		pos += tag.size();
+		const size_t end = std::min(description.find_first_of(" \t\r\n<\"'", pos), description.size());
+		addServers(out, parseAddresses(description.substr(pos, end - pos)));
+		pos = end;
 	}
-	size_t end = pos + tag.size();
-	while (end < description.size()) {
-		const char c = description[end];
-		if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '<' || c == '"' || c == '\'') {
-			break;
-		}
-		++end;
-	}
-	return parseAddress(description.substr(pos + tag.size(), end - pos - tag.size()));
+	return out;
 }
 
 std::string settingsPath() {
@@ -168,8 +209,8 @@ LocalSettings parseIni(const std::string &content) {
 	LocalSettings s;
 	std::istringstream in(content);
 	std::string line, section;
-	Endpoint ep;
-	bool haveAddress = false;
+	std::vector< Endpoint > latest; // servers of the last address line
+	std::string serverKey;          // the last key line
 	while (std::getline(in, line)) {
 		const size_t comment = line.find_first_of(";#");
 		if (comment != std::string::npos) {
@@ -194,16 +235,27 @@ LocalSettings parseIni(const std::string &content) {
 		}
 		if (section == "server") {
 			if (key == "address") {
-				if (auto a = parseAddress(val)) {
-					const std::string keepKey = ep.key;
-					ep                        = *a;
-					if (ep.key.empty()) {
-						ep.key = keepKey;
+				auto servers = parseAddresses(val);
+				if (!servers.empty()) {
+					for (Endpoint &ep : servers) {
+						if (ep.key.empty()) {
+							ep.key = serverKey;
+						}
 					}
-					haveAddress = true;
+					addServers(s.servers, servers);
+					latest = std::move(servers);
 				}
 			} else if (key == "key") {
-				ep.key = val;
+				// Belongs to the address line before it, and to every other address that has no key.
+				serverKey = val;
+				for (Endpoint &ep : s.servers) {
+					if (ep.key.empty() || std::find(latest.begin(), latest.end(), ep) != latest.end()) {
+						ep.key = val;
+					}
+				}
+				for (Endpoint &ep : latest) {
+					ep.key = val;
+				}
 			}
 		} else if (section == "player" && key == "name") {
 			s.characterName = val;
@@ -220,9 +272,6 @@ LocalSettings parseIni(const std::string &content) {
 			else if (key == "radiovolume") r.radioVolume = toFloat(val);
 			else if (key == "maxboost") r.maxBoost = toFloat(val);
 		}
-	}
-	if (haveAddress) {
-		s.server = ep;
 	}
 	return s;
 }
