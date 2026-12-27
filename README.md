@@ -65,7 +65,7 @@ Valheim server + mod ──TCP 47812, ~15×/s: every player's name, position, fa
 
    Keep the description short: under about 128 bytes, and the HTML Mumble's editor adds counts too.
    Mumble only sends a longer description to a client after that client has opened it, so the plugin
-   doesn't see the tag. The log then says `no Valheim server address found (… not downloaded yet …)`.
+   doesn't see the tag. The log then says `no game server address found (… not downloaded yet …)`.
    Opening the description once (hover over the channel or click it) fixes it for that player for good,
    because Mumble caches it.
 
@@ -91,7 +91,7 @@ The mod doesn't need to be installed on clients, and vanilla clients can join.
 ## Player setup
 
 1. Mumble ≥ 1.5: *Settings → Plugins → Install plugin…*, pick `valheim_radio.mumble_plugin`, enable
-   **Valheim** and tick *Positional audio* for it. *Link to game and transmit position* must be on.
+   **Spielfunk** and tick *Positional audio* for it. *Link to game and transmit position* must be on.
 2. *Settings → Audio Output → Positional Audio*:
    - enable it. You need stereo output. A Bluetooth headset in hands-free (mic) mode is mono, and
      Mumble skips 3D audio on mono output. Tick *Headphones* if you use them;
@@ -104,8 +104,7 @@ The mod doesn't need to be installed on clients, and vanilla clients can join.
      | Minimum Volume | 70 % (the server's `RadioVolume`) |
      | Bloom | leave as is |
 
-     If the server admin changes `StartDistance` or `RadioVolume`, change these to match. The Mumble
-     log prints your settings and the server's values when you're linked.
+     If the server admin changes `StartDistance` or `RadioVolume`, change these to match.
 
      Other values work too, because the plugin corrects Mumble's fade (`KeepVolume`). But **Minimum
      Volume must never be 0**, or Mumble mutes far voices before they can turn into radio. Below about
@@ -113,8 +112,8 @@ The mod doesn't need to be installed on clients, and vanilla clients can join.
      about both.
 3. *Settings → Plugins → Link to Game and transmit position* must be on, or nobody hears *you* in 3D.
 4. Use your character name as your Mumble name, or set it in the ini (below).
-5. Join the channel and load into the world. Mumble's log shows `Valheim Radio: found you ("name") in the
-   game`. If not, it lists the names that are in the game. It also says so if Mumble doesn't ask the plugin for
+5. Join the channel and load into the world. Mumble's log shows `Spielfunk: game connected, you
+   are "name"`. If nobody in the game has your name, it says so. It also warns if Mumble doesn't ask the plugin for
    your position, which steps 1 and 3 fix.
 
 ### Optional ini

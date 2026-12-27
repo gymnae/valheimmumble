@@ -138,6 +138,11 @@ static double gainDb(bool(*audio)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_
 }
 
 static bool logged(const std::string&s){ return std::any_of(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); }
+static long count(const std::string&s){ return std::count_if(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); }
+// The log must never name anybody but ourselves.
+static void checkPrivacy(){ bool ok=true; for(std::string l:logs){ for(char&c:l) c=tolower(c);
+  for(const char*n:{"bjorn","sigrid","astrid","xx_gamer_xx","nobody","hilda","ulf"}) if(l.find(n)!=std::string::npos){ ok=false; printf("        names another player: %s\n",l.c_str()); } }
+  CHECK(ok && !logs.empty(), "log names no other player"); CHECK(!logged("settings file") && !logged("hearing") && !logged("Valheim server"), "no chatter"); }
 int multiServer(const char*lib);
 int ownNames(const char*lib);
 void dopplerTests(void*h, FakeServer&srv);
@@ -189,13 +194,14 @@ int main(int argc, char**argv){
   printf("plugin, channel description not downloaded:\n");
   sym<mumble_error_t(*)(mumble_plugin_id_t)>(h,"mumble_init")(7);
   std::this_thread::sleep_for(1500ms);
-  CHECK(std::any_of(logs.begin(),logs.end(),[](const std::string&l){return l.find("no Valheim server address found (channel \"Valheim\": description empty")!=std::string::npos;}),
+  CHECK(std::any_of(logs.begin(),logs.end(),[](const std::string&l){return l.find("no game server address found (channel \"Valheim\": description empty")!=std::string::npos;}),
         "says why it isn't connecting");
 
   printf("plugin, wrong key in channel description:\n");
   g_desc = "<p>Our server. valheim-radio=127.0.0.1:" + std::to_string(port) + "/wrongkey</p>";
   std::this_thread::sleep_for(1500ms);
   CHECK(srv.rejected>0 && srv.authed==0, "server rejected wrong key");
+  std::this_thread::sleep_for(6s); CHECK(srv.rejected>1 && count("no connection to game server")==1 && !logged("connected to game server"), "wrong key: reported once, not at every retry");
   CHECK(initPD(0,0,0)==MUMBLE_PDEC_ERROR_TEMP, "not linked");
 
   printf("plugin, correct key (description edited while running):\n");
@@ -206,6 +212,7 @@ int main(int argc, char**argv){
   float ap[3],ad[3],ax[3],cp[3],cd[3],cx[3]; const char*ctx,*id;
   bool ok=fetch(ap,ad,ax,cp,cd,cx,&ctx,&id);
   CHECK(ok && ap[0]==10 && ap[2]==5 && cp[1]==31.6f && ad[2]==1 && ax[1]==1 && std::string(ctx)=="valheim-test" && std::string(id)=="Ragnar", "positional data");
+  std::this_thread::sleep_for(300ms); CHECK(count("Spielfunk: connected to game server 127.0.0.1:")==1 && count("Spielfunk: game connected, you are \"Ragnar\"")==1, "log: connected");
 
   bool mod; double g;
   g=gainDb(audio,2,&mod); printf("        bjorn gain %.2f dB\n", g); CHECK(fabs(g)<0.5, "user 'bjorn' 5 m away (case-insensitive match): about unchanged");
@@ -224,7 +231,9 @@ int main(int argc, char**argv){
   srv.shutdown();
   std::this_thread::sleep_for(3500ms);
   CHECK(initPD(0,0,0)==MUMBLE_PDEC_ERROR_TEMP && !fetch(ap,ad,ax,cp,cd,cx,&ctx,&id), "unlinked after snapshots stop");
+  std::this_thread::sleep_for(6s); CHECK(logged("lost the connection to game server") && logged("game disconnected") && count("cannot reach game server")==1, "log: disconnected, unreachable once");
   sym<void(*)()>(h,"mumble_shutdown")();
+  checkPrivacy();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
   return fails!=0;
 }
@@ -365,6 +374,7 @@ int multiServer(const char*lib){
   CHECK(logged("use the same Context"), "warns about servers sharing a context");
 
   sym<void(*)()>(h,"mumble_shutdown")();
+  checkPrivacy();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
   return fails!=0;
 }
@@ -383,7 +393,6 @@ int ownNames(const char*lib){
   auto identity=[&]{ float v[6][3]; const char*c,*id; return fetch(v[0],v[1],v[2],v[3],v[4],v[5],&c,&id) ? std::string(id) : std::string("-"); };
   auto becomes=[&](const std::string&want){ for(int i=0;i<60;i++){ if(identity()==want) return true; std::this_thread::sleep_for(50ms); } return false; };
   auto announces=[&](const std::string&want){ for(int i=0;i<30;i++){ std::string n; auto d=sent; if(sentId==vr::kNameDataID && vr::parseNameAnnouncement(d.data(),d.size(),n) && n==want) return true; std::this_thread::sleep_for(50ms); } return false; };
-  auto count=[&](const std::string&s){ return std::count_if(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); };
   bool mod;
 
   printf("name in the ini and Mumble name:\n");
@@ -402,15 +411,17 @@ int ownNames(const char*lib){
   CHECK(!logged("Mumble doesn't ask"), "no warning while Mumble asks for the position");
   std::this_thread::sleep_for(10500ms);
   CHECK(count("Mumble doesn't ask")==1, "warns once when Mumble doesn't ask for the position");
-  CHECK(!logged("nobody in the game is called"), "no list of names while found");
+  CHECK(!logged("no player called"), "nothing about names while found");
 
   srv.set({{"Hilda",0,30,0},{"Bjorn",0,30,1}}); std::this_thread::sleep_for(4s);
-  CHECK(logged("nobody in the game is called \"Viking\" or \"Skier\" or \"Ragnar\". There are: \"bjorn\", \"hilda\""), "not found: says so and lists who is there");
-  srv.set({{"Hilda",0,30,0}}); std::this_thread::sleep_for(4s);
-  srv.set({}); std::this_thread::sleep_for(4s);
-  CHECK(count("nobody in the game is called")==1, "somebody leaves, nobody there: silent");
+  CHECK(logged("game disconnected") && !logged("no player called"), "left the game, others still there: no complaint about the name");
+  writeIni("[player]\nname = Viking, Skipper\n"); std::this_thread::sleep_for(7s);
+  CHECK(logged("no player called \"Viking\" or \"Skipper\" or \"Ragnar\" in the game"), "never found under these names: says so");
+  srv.set({{"Hilda",0,30,0}}); std::this_thread::sleep_for(4s); srv.set({}); std::this_thread::sleep_for(1s); srv.set({{"Ulf",0,30,0}}); std::this_thread::sleep_for(4s);
+  CHECK(count("no player called")==1, "others come and go: not repeated");
 
   sym<void(*)()>(h,"mumble_shutdown")();
+  checkPrivacy();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
   return fails!=0;
 }

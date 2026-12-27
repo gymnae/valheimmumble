@@ -1,9 +1,10 @@
 Positional audio for Valheim in Mumble, with a walkie-talkie radio effect for distant players. Players keep a vanilla game; they only install a Mumble plugin.
 
-## New in 2.3.0
+## New in 2.4.0
 
-- **Several names.** `name = Ragnar, Bjorn` in the ini file: the plugin uses the first name that is in the game, and always tries your Mumble name last. So one setup works for several characters and for other games with the same plugin. Before, a `name` replaced your Mumble name, and on a server without that name the plugin stayed connected and silent.
-- **It says what is wrong.** If you aren't found, Mumble's log lists the names that are in the game. If Mumble doesn't ask the plugin for your position, the log says which settings to change.
+- **New name: Spielfunk.** The plugin now works for several games, so Mumble's plugin list and log no longer say "Valheim". Your settings, the ini file and the `valheim-radio=` tag stay the same, and it works together with older versions.
+- **A much shorter log.** It says when the game server and your game are connected, and what is wrong if they aren't. A server that can't be reached is reported once instead of at every retry.
+- **It no longer names other players**, neither who you hear nor who is in the game.
 - The server mod hasn't changed.
 
 ## Downloads

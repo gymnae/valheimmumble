@@ -39,7 +39,7 @@ namespace {
 		return std::nullopt;
 	}
 
-	const char *kTemplate = R"(; Valheim Radio - Mumble plugin settings. Everything here is optional.
+	const char *kTemplate = R"(; Spielfunk - Mumble plugin settings. Everything here is optional.
 ;
 ; Normally the server address comes from the Mumble channel description
 ; (tag "valheim-radio=host:port/key"), so you don't need to set anything.

@@ -201,7 +201,7 @@ double nowSeconds() {
 
 void logMsg(const std::string &msg) {
 	if (g_apiValid) {
-		g_api.log(g_id, ("Valheim Radio: " + msg).c_str());
+		g_api.log(g_id, ("Spielfunk: " + msg).c_str());
 	}
 }
 
@@ -422,17 +422,33 @@ void connectionLoop(Connection &conn) {
 	socket_t s = kBadSocket;
 	std::vector< uint8_t > rx;
 	auto nextAttempt = Clock::now();
-	std::string lastError;
 	std::string usedAddr;
 	size_t rotate = 0; // which resolved address to try first
-	bool gotData = false;
+	bool live    = false; // got a snapshot over this connection
+	auto connectedAt = nextAttempt;
 	uint8_t buf[8192];
+
+	// Each kind of problem is reported once, not at every retry, until the connection has worked again.
+	enum Problem { Unreachable = 1, Refused = 2, NoData = 4 };
+	int reported = 0;
+	auto report  = [&](Problem kind, const std::string &msg) {
+		if (!(reported & kind) && !conn.stop.load()) {
+			queueLog(msg);
+			reported |= kind;
+		}
+	};
 
 	auto disconnect = [&](const std::string &why) {
 		if (s != kBadSocket) {
 			closeSocket(s);
 			s = kBadSocket;
-			queueLog("disconnected from " + addrLabel(current) + " via " + usedAddr + " (" + why + ")");
+			if (live) {
+				queueLog("lost the connection to game server " + addrLabel(current) + " (" + why + ")");
+			} else {
+				report(Refused, "no connection to game server " + addrLabel(current) + " via " + usedAddr + " (" + why
+									+ "), still trying");
+			}
+			live = false;
 		}
 		std::lock_guard< std::mutex > lock(g_snapMtx);
 		conn.snap.valid = false;
@@ -454,22 +470,22 @@ void connectionLoop(Connection &conn) {
 				++rotate;
 			}
 			if (s == kBadSocket) {
-				const std::string err = "cannot reach Valheim server at " + addrLabel(current) + " (" + detail + ")";
-				if (err != lastError && !conn.stop.load()) {
-					queueLog(err + " (retrying)");
-					lastError = err;
-				}
+				report(Unreachable, "cannot reach game server " + addrLabel(current) + " (" + detail + "), still trying");
 				continue;
 			}
-			lastError.clear();
 			rx.clear();
-			gotData = false;
-			queueLog("connected to Valheim server " + addrLabel(current) + " via " + usedAddr);
+			live        = false;
+			connectedAt = Clock::now();
+		}
+
+		if (!live && Clock::now() - connectedAt > std::chrono::seconds(10)) {
+			report(NoData, "game server " + addrLabel(current) + " answers, but sends no player positions. Is the port right, "
+						   "and are the plugin and the server mod up to date?");
 		}
 
 		const int n = static_cast< int >(recv(s, reinterpret_cast< char * >(buf), sizeof(buf), 0));
 		if (n == 0) {
-			if (!gotData) {
+			if (!live) {
 				// Closed before the first snapshot: a wrong key, or something other than the mod
 				// accepted the connection (e.g. a Docker/router proxy on IPv6 with nothing behind it).
 				// Start with the host's next address next time.
@@ -486,7 +502,6 @@ void connectionLoop(Connection &conn) {
 			}
 			continue;
 		}
-		gotData = true;
 		rx.insert(rx.end(), buf, buf + n);
 		size_t off = 0;
 		while (rx.size() - off >= 4) {
@@ -503,15 +518,20 @@ void connectionLoop(Connection &conn) {
 			vr::Snapshot snap;
 			if (vr::parseSnapshot(rx.data() + off + 4, len, snap)) {
 				storeSnapshot(conn.snap, std::move(snap));
+				if (!live) {
+					live     = true;
+					reported = 0;
+					queueLog("connected to game server " + addrLabel(current));
+				}
 			}
 			off += 4 + len;
 		}
 		rx.erase(rx.begin(), rx.begin() + static_cast< std::ptrdiff_t >(std::min(off, rx.size())));
 	}
-	if (s != kBadSocket && !g_stop.load()) {
-		disconnect("server address changed");
-	} else if (s != kBadSocket) {
+	if (s != kBadSocket) { // stopped by us: nothing to report
 		closeSocket(s);
+		std::lock_guard< std::mutex > lock(g_snapMtx);
+		conn.snap.valid = false;
 	}
 	conn.done = true;
 }
@@ -640,8 +660,7 @@ void refreshPaSettings() {
 	}
 }
 
-// Logs Mumble's positional-audio settings whenever they (or the radio config) change, with a warning
-// if they keep far voices from being heard as radio.
+// Warns if Mumble's positional-audio settings keep far voices from being heard as radio.
 void checkPaSettings(const vr::RadioOverrides &overrides) {
 	static std::string last;
 	PaSettings pa;
@@ -667,26 +686,23 @@ void checkPaSettings(const vr::RadioOverrides &overrides) {
 	if (!pa.valid || !cfg.enabled) {
 		return;
 	}
-	char buf[512];
-	std::snprintf(buf, sizeof(buf),
-				  "Mumble positional audio: minimum distance %.1f m, maximum distance %.1f m, minimum volume %.0f%%; "
-				  "radio from %.0f m (full at %.0f m) at %.0f%% volume%s",
-				  pa.minDistance, pa.maxDistance, pa.minVolume * 100.f, cfg.start, cfg.full, cfg.radioVolume * 100.f,
-				  cfg.keepVolume ? ", volume curve set by the plugin" : ", Mumble's volume curve (KeepVolume off)");
-	std::string msg = buf;
+	std::string msg;
 	if (cfg.keepVolume && pa.minVolume < 0.02f) {
-		msg += ". WARNING: Minimum Volume is 0 - Mumble mutes voices beyond the maximum distance, so they can't "
+		msg = "WARNING: Mumble's Minimum Volume for positional audio is 0 - Mumble mutes voices beyond the maximum distance, so they can't "
 			   "become radio. Set Minimum Volume to 30% or more.";
 	} else if (cfg.keepVolume && cfg.radioVolume / std::max(pa.minVolume, 1e-3f) > std::max(cfg.maxBoost, 1.f)) {
+		char buf[256];
 		std::snprintf(buf, sizeof(buf),
-					  ". WARNING: Minimum Volume is too low for the radio volume (needs %.1fx boost, MaxBoost is %.1f) - "
+					  "WARNING: Mumble's Minimum Volume for positional audio is too low for the radio volume (needs %.1fx boost, MaxBoost is %.1f) - "
 					  "far voices will be quieter. Raise Minimum Volume.",
 					  cfg.radioVolume / std::max(pa.minVolume, 1e-3f), cfg.maxBoost);
-		msg += buf;
+		msg = buf;
 	}
 	if (msg != last) {
 		last = msg;
-		logMsg(msg);
+		if (!msg.empty()) {
+			logMsg(msg);
+		}
 	}
 }
 
@@ -702,7 +718,7 @@ void checkContexts() {
 			for (size_t j = i + 1; j < g_connections.size() && msg.empty(); ++j) {
 				const Connection &a = *g_connections[i], &b = *g_connections[j];
 				if (snapFresh(a.snap, now) && snapFresh(b.snap, now) && a.snap.context == b.snap.context) {
-					msg = "WARNING: the Valheim servers " + addrLabel(a.ep) + " and " + addrLabel(b.ep)
+					msg = "WARNING: the game servers " + addrLabel(a.ep) + " and " + addrLabel(b.ep)
 						  + " use the same Context. Clear \"Context\" in one server mod's config and restart that "
 							"server, or players on different servers hear each other in 3D";
 				}
@@ -768,8 +784,9 @@ void workerLoop() {
 	vr::SettingsFile file;
 	vr::LocalSettings local;
 	auto nextMumble = Clock::now(), nextSettings = Clock::now(), nextAnnounce = Clock::now();
-	std::set< std::string > lastThere, named; // who is in the game while we aren't; whom we have told about
-	auto thereSince = Clock::now(), foundSince = Clock::now();
+	std::set< std::string > lastWithout; // servers with players while we aren't in the game
+	std::set< std::string > nameSettled; // servers where we were found, or told that we aren't
+	auto withoutSince = Clock::now(), foundSince = Clock::now();
 	bool notAsked = false; // told that Mumble doesn't want our position
 	std::string announcedName;
 	std::string linkedTo; // address of the server we were last found on, empty if none
@@ -824,7 +841,7 @@ void workerLoop() {
 			// Say why we're not connecting, instead of staying silent.
 			std::string noServer;
 			if (view.connected && servers.empty()) {
-				noServer = "no Valheim server address found (" + view.tagStatus
+				noServer = "no game server address found (" + view.tagStatus
 						   + "). Mumble only sends channel descriptions longer than about 128 bytes (HTML "
 							 "included) once you open them: keep the description short, open it once, or set "
 							 "the address in valheim_radio.ini";
@@ -836,13 +853,10 @@ void workerLoop() {
 				lastNoServer = noServer;
 			}
 			std::lock_guard< std::mutex > lock(g_idMtx);
-			if (servers != g_ident.endpoints && !servers.empty()) {
-				std::string list;
-				for (const vr::Endpoint &ep : servers) {
-					list += (list.empty() ? "" : ", ") + addrLabel(ep);
-				}
-				queueLog((servers.size() == 1 ? "using Valheim server " : "using whichever Valheim server you are on: ")
-						 + list + (!local.servers.empty() ? " (from valheim_radio.ini)" : " (from channel description)"));
+			if (servers != g_ident.endpoints || !std::equal(names.begin(), names.end(), g_ident.myNames.begin(),
+															g_ident.myNames.end(),
+															[](const MyName &a, const MyName &b) { return a.key == b.key; })) {
+				nameSettled.clear();
 			}
 			g_ident.endpoints     = std::move(servers);
 			g_ident.myNames       = std::move(names);
@@ -856,7 +870,7 @@ void workerLoop() {
 
 		const std::vector< MyName > names = myNames();
 		std::string server, me;
-		std::set< std::string > there; // everybody in the game, if we aren't
+		std::set< std::string > without; // servers with players, if we aren't in the game
 		bool several = false;
 		{
 			std::lock_guard< std::mutex > lock(g_snapMtx);
@@ -866,10 +880,8 @@ void workerLoop() {
 				me     = findMe(c->snap.players, names)->display;
 			} else {
 				for (const auto &conn : g_connections) {
-					if (snapFresh(conn->snap, now)) {
-						for (const auto &p : conn->snap.players) {
-							there.insert(p.first);
-						}
+					if (snapFresh(conn->snap, now) && !conn->snap.players.empty()) {
+						without.insert(addrLabel(conn->ep));
 					}
 				}
 			}
@@ -887,32 +899,30 @@ void workerLoop() {
 			}
 		}
 		if (server != linkedTo) {
-			logMsg(!server.empty() ? "found you (\"" + me + "\") in the game" + (several ? " on " + server : "")
-								   : "you are not in the game any more");
+			logMsg(!server.empty() ? "game connected, you are \"" + me + "\"" + (several ? " (on " + server + ")" : "")
+								   : "game disconnected");
+			if (!server.empty()) {
+				nameSettled.insert(server);
+			}
 			linkedTo   = server;
 			foundSince = now;
 			notAsked   = false;
-			named.clear();
 		}
 
-		// Without this, a wrong name looks like a working connection on which nothing happens. Wait until the
-		// names have settled, and speak up again only when somebody new is there.
-		if (there != lastThere) {
-			lastThere  = there;
-			thereSince = now;
+		// Without this, a wrong name looks like a working connection on which nothing happens. Once per server, and
+		// not where we were found before: then we have just left. Never says who is there.
+		if (without != lastWithout) {
+			lastWithout  = without;
+			withoutSince = now;
 		}
-		if (!names.empty() && now - thereSince > std::chrono::seconds(3)
-			&& !std::includes(named.begin(), named.end(), there.begin(), there.end())) {
-			named.insert(there.begin(), there.end());
-			std::string mine, others;
+		if (!names.empty() && now - withoutSince > std::chrono::seconds(3)
+			&& !std::includes(nameSettled.begin(), nameSettled.end(), without.begin(), without.end())) {
+			nameSettled.insert(without.begin(), without.end());
+			std::string mine;
 			for (const MyName &n : names) {
 				mine += (mine.empty() ? "\"" : " or \"") + n.display + "\"";
 			}
-			for (const std::string &n : there) {
-				others += (others.empty() ? "\"" : ", \"") + n + "\"";
-			}
-			logMsg("nobody in the game is called " + mine + ". There are: " + others
-				   + ". If you are one of them, set that name in valheim_radio.ini");
+			logMsg("no player called " + mine + " in the game. If your character has another name, set it in valheim_radio.ini");
 		}
 
 		// Mumble asks about every second while no plugin is linked, and all the time once we are.
@@ -920,7 +930,7 @@ void workerLoop() {
 			&& now.time_since_epoch().count() - g_askedAt.load() > Clock::duration(kAskedTimeout).count()) {
 			notAsked = true;
 			logMsg("WARNING: Mumble doesn't ask for your position, so there is no direction. In Settings > Plugins, turn on "
-				   "\"Link to Game and transmit position\", tick \"Positional audio\" for Valheim and untick it for the "
+				   "\"Link to Game and transmit position\", tick \"Positional audio\" for Spielfunk and untick it for the "
 				   "other plugins, such as Link");
 		}
 	}
@@ -946,7 +956,7 @@ void toggleRadio(KeySource source) {
 	const bool on = !g_radioOn.load();
 	g_radioOn     = on;
 	g_beep        = on ? 1 : -1;
-	queueLog(on ? "radio switched on" : "radio switched off - you only hear players nearby");
+	queueLog(on ? "radio switched on" : "radio switched off");
 }
 
 void hotkeyLoop() {
@@ -1032,18 +1042,21 @@ const SnapshotState *findSelf(Clock::time_point now, PlayerTrack &out, std::stri
 	return &c->snap;
 }
 
-// Audio thread: once per speaker, after ~3 s of talking, logs how much audio Mumble hands us per second
-// of real time. 1.0x is expected; 2.0x means each piece of audio is processed twice (e.g. two copies
-// of the plugin, or Mumble calling us twice), which doubles the radio effect.
-void measureAudioRate(mumble_userid_t uid, const std::string &name, uint32_t frames, uint16_t channels,
-					  uint32_t rate) {
+// Audio thread: warns once if Mumble hands us more audio than real time (measured over ~3 s of talking).
+// Then each piece of audio is processed twice (e.g. two copies of the plugin, or Mumble calling us twice),
+// which doubles the radio effect.
+void checkAudioRate(mumble_userid_t uid, uint32_t frames, uint32_t rate) {
 	struct Meter {
 		double last = -1, talkTime = 0, frames = 0;
 		bool done   = false;
 	};
 	static std::unordered_map< mumble_userid_t, Meter > meters;
+	static bool warned = false;
+	if (warned || rate == 0) {
+		return;
+	}
 	Meter &m = meters[uid];
-	if (m.done || rate == 0) {
+	if (m.done) {
 		return;
 	}
 	const double now = nowSeconds();
@@ -1054,46 +1067,11 @@ void measureAudioRate(mumble_userid_t uid, const std::string &name, uint32_t fra
 	m.last = now;
 	if (m.talkTime >= 3.0) {
 		m.done = true;
-		char buf[200];
-		const double ratio = m.frames / (m.talkTime * rate);
-		std::snprintf(buf, sizeof(buf), "audio from \"%s\": %.2fx real time, %u channel(s), %u Hz%s", name.c_str(),
-					  ratio, static_cast< unsigned >(channels), static_cast< unsigned >(rate),
-					  ratio > 1.5 ? " - WARNING: audio is processed more than once (two copies of the plugin "
-									"installed?), the radio effect is doubled"
-								  : "");
-		queueLog(buf);
-	}
-}
-
-// Audio thread: logs (via the worker) when a speaker's state changes, so a missing radio effect can be
-// traced to name matching or distance.
-void reportSpeaker(mumble_userid_t uid, const std::string &name, bool matched, float distance,
-				   const vr::RadioConfig &cfg) {
-	static std::unordered_map< mumble_userid_t, int > states; // 1 unmatched, 2 direct, 3 radio
-	int &st = states[uid];
-	int next;
-	if (!matched) {
-		next = 1;
-	} else if (distance > cfg.start) {
-		next = 3;
-	} else if (st == 3 && distance > cfg.start - 3.f) {
-		next = 3; // hysteresis
-	} else {
-		next = 2;
-	}
-	if (next == st) {
-		return;
-	}
-	st = next;
-	char buf[96];
-	std::snprintf(buf, sizeof(buf), "%.0f m away", distance);
-	if (next == 1) {
-		queueLog("hearing Mumble user \"" + name + "\" but no game character on your server has that name - no radio effect for "
-				 "them (their character name must equal their Mumble name, or they set it in their valheim_radio.ini)");
-	} else if (next == 2) {
-		queueLog("hearing \"" + name + "\", " + buf + " - direct voice");
-	} else {
-		queueLog("hearing \"" + name + "\", " + buf + " - radio" + (cfg.enabled ? "" : " (but radio is disabled)"));
+		if (m.frames / (m.talkTime * rate) > 1.5) {
+			warned = true;
+			queueLog("WARNING: audio is processed more than once (two copies of the plugin installed?), the radio effect "
+					 "is doubled");
+		}
 	}
 }
 
@@ -1121,7 +1099,6 @@ mumble_error_t mumble_init(mumble_plugin_id_t id) {
 	g_netThread    = std::thread(netLoop);
 	g_workerThread = std::thread(workerLoop);
 	g_hotkeyThread = std::thread(hotkeyLoop);
-	logMsg("settings file: " + vr::settingsPath());
 	return MUMBLE_STATUS_OK;
 }
 
@@ -1141,14 +1118,14 @@ void mumble_shutdown() {
 #endif
 }
 
-MumbleStringWrapper mumble_getName() { return wrap("Valheim"); }
+MumbleStringWrapper mumble_getName() { return wrap("Spielfunk"); }
 MumbleStringWrapper mumble_getAuthor() { return wrap("valheimmumble"); }
 MumbleStringWrapper mumble_getDescription() {
-	return wrap("Positional audio for Valheim with a vanilla game client (needs the server-side BepInEx mod). "
+	return wrap("Positional audio for games whose server sends the players' positions (e.g. Valheim with the server mod). "
 				"Players beyond a configurable distance sound like they are talking over a radio.");
 }
 mumble_version_t mumble_getAPIVersion() { return MUMBLE_PLUGIN_API_VERSION; }
-mumble_version_t mumble_getVersion() { return { 2, 3, 0 }; }
+mumble_version_t mumble_getVersion() { return { 2, 4, 0 }; }
 
 void mumble_registerAPIFunctions(void *apiStruct) {
 	g_api      = MUMBLE_API_CAST(apiStruct);
@@ -1204,7 +1181,10 @@ bool mumble_fetchPositionalData(float *avatarPos, float *avatarDir, float *avata
 
 void mumble_shutdownPositionalData() {}
 
-MumbleStringWrapper mumble_getPositionalDataContextPrefix() { return wrap("Valheim"); }
+MumbleStringWrapper mumble_getPositionalDataContextPrefix() {
+	// Not the plugin's name: a different prefix would separate us from players with older versions.
+	return wrap("Valheim");
+}
 
 // ---- name announcements ------------------------------------------------------------------------
 
@@ -1313,9 +1293,7 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 			motion.epoch = it->second.epoch * 1000003u + me.epoch;
 		}
 	}
-	reportSpeaker(userID, speakerName, matched, distance, cfg);
-	measureAudioRate(userID, speakerName.empty() ? "#" + std::to_string(userID) : speakerName, sampleCount,
-					 channelCount, sampleRate);
+	checkAudioRate(userID, sampleCount, sampleRate);
 	if (!cfg.enabled) {
 		g_lookahead.erase(userID);
 		g_air.erase(userID);

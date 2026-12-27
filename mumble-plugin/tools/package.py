@@ -14,7 +14,7 @@ import argparse
 import os
 import zipfile
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 
 def main():
@@ -39,7 +39,7 @@ def main():
   <assets>
 {assets}
   </assets>
-  <name>Valheim</name>
+  <name>Spielfunk</name>
   <version>{VERSION}</version>
 </bundle>
 """
