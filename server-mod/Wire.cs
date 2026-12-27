@@ -17,7 +17,7 @@ namespace ValheimMumbleRadio
     public struct WireRadio
     {
         public bool Enabled, Squelch, KeepVolume;
-        public float Start, Full, Noise, Drive, Crackle, RadioVolume, MaxBoost;
+        public float Start, Full, Noise, Drive, Crackle, RadioVolume, MaxBoost, Doppler;
     }
 
     public enum HelloResult
@@ -55,7 +55,7 @@ namespace ValheimMumbleRadio
             w.Write((byte)(radio.Enabled ? 1 : 0));
             w.Write((byte)(radio.Squelch ? 1 : 0));
             w.Write((byte)(radio.KeepVolume ? 1 : 0));
-            w.Write((byte)0);
+            w.Write(EncodeDoppler(radio.Doppler));
             int count = Math.Min(players.Count, ushort.MaxValue);
             w.Write((ushort)count);
             for (int i = 0; i < count; i++)
@@ -93,6 +93,14 @@ namespace ValheimMumbleRadio
                 return HelloResult.Malformed;
             string key = Encoding.UTF8.GetString(data, 12, keyLen);
             return key == (expectedKey ?? "") ? HelloResult.Ok : HelloResult.WrongKey;
+        }
+
+        /// <summary>255 = off, otherwise strength * 50. 0 is what older mods send: "not set".</summary>
+        private static byte EncodeDoppler(float strength)
+        {
+            if (!(strength > 0f))
+                return 255;
+            return (byte)Math.Max(1, Math.Min(150, (int)Math.Round(strength * 50f)));
         }
 
         private static void WriteString(BinaryWriter w, string s)

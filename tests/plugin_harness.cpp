@@ -53,6 +53,7 @@ static MumbleAPI fakeApi(){
 struct P{std::string n; float x,y,z;};
 struct FakeServer {
   std::string key, context; std::vector<P> players; // players: guarded by m
+  std::atomic<uint8_t> doppler{255}; // the snapshot's doppler byte; 255 = off
   std::mutex m; std::atomic<bool> stop{false}; std::atomic<int> authed{0}, rejected{0};
   int lfd=-1, port=0; std::thread t;
   FakeServer(std::string k, std::string c, std::vector<P> p):key(k),context(c),players(p){
@@ -77,7 +78,7 @@ void FakeServer::run(){
     authed++;
     while(!stop){
       vr::Writer w; w.put(vr::kSnapshotMagic); w.put(vr::kVersion); w.put(uint16_t(0)); w.str(context);
-      float rf[7]={30,60,0.035f,4,1,0.7f,4}; for(float x:rf) w.put(x); uint8_t fl[4]={1,1,1,0}; for(auto b:fl) w.put(b);
+      float rf[7]={30,60,0.035f,4,1,0.7f,4}; for(float x:rf) w.put(x); uint8_t fl[4]={1,1,1,doppler}; for(auto b:fl) w.put(b);
       std::vector<P> ps; { std::lock_guard<std::mutex> l(this->m); ps=players; }
       w.put(uint16_t(ps.size())); float dir[3]={0,0,1}; for(auto&p:ps){ w.str(p.n); float pos[3]={p.x,p.y,p.z}; w.vec3(pos); w.vec3(dir);}
       auto f=w.framed(); if(send(c,f.data(),f.size(),MSG_NOSIGNAL)<=0) break; std::this_thread::sleep_for(50ms);
@@ -111,6 +112,7 @@ static double gainDb(bool(*audio)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_
 
 static bool logged(const std::string&s){ return std::any_of(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); }
 int multiServer(const char*lib);
+void dopplerTests(void*h, FakeServer&srv);
 
 int main(int argc, char**argv){
   if(argc>2 && std::string(argv[2])=="multi") return multiServer(argv[1]);
@@ -126,13 +128,14 @@ int main(int argc, char**argv){
   a=vr::findChannelTags("<p>Valheim crew</p><p>valheim-radio=vh.example.org:47812/abc</p>"); CHECK((a==Eps{{"vh.example.org",47812,"abc"}}), "tag inside HTML");
   a=vr::findChannelTags("<p>valheim-radio=h:1,2/a</p><p>valheim-radio=g:3/b</p>"); CHECK((a==Eps{{"h",1,"a"},{"h",2,"a"},{"g",3,"b"}}), "several tags");
   CHECK(vr::findChannelTags("<p>nothing here</p>").empty(), "no tag");
-  auto ini=vr::parseIni("[server]\naddress = 1.2.3.4:5000 ; comment\nkey=abc\n[player]\nname = Ragnar the Red\n[radio]\nstart=10\nsquelch=off\n");
+  auto ini=vr::parseIni("[server]\naddress = 1.2.3.4:5000 ; comment\nkey=abc\n[player]\nname = Ragnar the Red\n[radio]\nstart=10\nsquelch=off\ndoppler=2\n");
   CHECK((ini.servers==Eps{{"1.2.3.4",5000,"abc"}}), "ini server");
   CHECK((vr::parseIni("[server]\nkey=k\naddress=h:1\n").servers==Eps{{"h",1,"k"}}) && (vr::parseIni("[server]\naddress=h:1/x\nkey=k\n").servers==Eps{{"h",1,"k"}}), "ini key before address, key line over inline key");
   CHECK((vr::parseIni("[server]\naddress=h:1,2\nkey=k\n").servers==Eps{{"h",1,"k"},{"h",2,"k"}}), "ini several servers, one key");
   CHECK((vr::parseIni("[server]\naddress=h:1\nkey=a\naddress=g:2\nkey=b\n").servers==Eps{{"h",1,"a"},{"g",2,"b"}}), "ini several servers, own keys");
-  CHECK(ini.characterName=="Ragnar the Red" && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch, "ini player/radio");
+  CHECK(ini.characterName=="Ragnar the Red" && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch && ini.radio.doppler && *ini.radio.doppler==2, "ini player/radio");
   CHECK(vr::parseIni("").servers.empty(), "empty ini");
+  CHECK(vr::decodeDoppler(0)==1 && vr::decodeDoppler(255)==0 && vr::decodeDoppler(50)==1 && vr::decodeDoppler(150)==3, "doppler byte");
 
   FakeServer srv("s3cret","valheim-test",{{"Ragnar",10,31.6f,5},{"Bjorn",10,31.6f,10},{"Sigrid",10,31.6f,95},{"Astrid",-80,31.6f,5}}); int port=srv.port;
 
@@ -176,6 +179,8 @@ int main(int argc, char**argv){
   g=gainDb(audio,4,&mod); CHECK(mod, "after announcing 'Astrid' (90 m away): radio");
   CHECK(!recvData(1,4,(const uint8_t*)"x",1,"other-plugin"), "foreign plugin data ignored");
 
+  dopplerTests(h, srv);
+
   printf("server goes away:\n");
   srv.shutdown();
   std::this_thread::sleep_for(3500ms);
@@ -183,6 +188,56 @@ int main(int argc, char**argv){
   sym<void(*)()>(h,"mumble_shutdown")();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
   return fails!=0;
+}
+
+// A speaker's transmission through a fake Mumble mix (positional: ear gains and interaural offsets, buffer
+// with lookahead). Returns the left ear, including 300 ms after Mumble dropped the voice.
+static std::vector<float> mixVoice(void*h, mumble_userid_t u, int blocks, bool*modified){
+  auto audio=sym<bool(*)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_userid_t)>(h,"mumble_onAudioSourceFetched");
+  auto output=sym<bool(*)(float*,uint32_t,uint16_t,uint32_t)>(h,"mumble_onAudioOutputAboutToPlay");
+  const int F=480, D=20; std::vector<float> buf(F+D), left; long t=0; *modified=false;
+  auto next=[&]{ float v=0.1f*sinf(t*2*3.14159265f*300/48000); t++; return v; };
+  for(int i=0;i<D;i++) buf[i]=next();
+  auto due=std::chrono::steady_clock::now();
+  for(int b=0;b<blocks+30;b++){
+    std::vector<float> mix(2*F,0.f);
+    if(b<blocks){
+      if(b) std::copy(buf.begin()+F,buf.end(),buf.begin());
+      for(int i=0;i<F;i++) buf[D+i]=next();
+      *modified|=audio(buf.data(),F,1,48000,true,u);
+      for(int i=0;i<F;i++){ mix[2*i]=0.8f*buf[i+15]; mix[2*i+1]=0.3f*buf[i+4]; }
+    }
+    output(mix.data(),F,2,48000);
+    for(int i=0;i<F;i++) left.push_back(mix[2*i]);
+    std::this_thread::sleep_until(due+=10ms);
+  }
+  return left;
+}
+static float maxStep(const std::vector<float>&x){ float m=0; for(size_t i=1;i<x.size();i++) m=std::max(m,fabsf(x[i]-x[i-1])); return m; }
+static int lastSound(const std::vector<float>&x){ int l=0; for(size_t i=0;i<x.size();i++) if(fabsf(x[i])>1e-3f) l=int(i); return l/48; } // ms
+
+void dopplerTests(void*h, FakeServer&srv){
+  bool mod; const auto before=[&]{ std::lock_guard<std::mutex> l(srv.m); return srv.players; }();
+  const P me{"Ragnar",0,30,0}; auto bjornAt=[&](float z){ srv.set({me,{"Bjorn",0,30,z}}); };
+  printf("doppler:\n");
+  bjornAt(1.5f); std::this_thread::sleep_for(300ms);
+  auto off=mixVoice(h,2,40,&mod); CHECK(!mod && lastSound(off)<=400, "off: close voice untouched, nothing after it ends");
+  srv.doppler=0; std::this_thread::sleep_for(200ms);
+  auto on=mixVoice(h,2,40,&mod); CHECK(mod, "server doesn't say (older mod): on");
+  bjornAt(25); std::this_thread::sleep_for(300ms);
+  on=mixVoice(h,2,40,&mod); int first=0; while(fabsf(on[first])<1e-3f) first++;
+  printf("        25 m away: heard from %d to %d ms\n", first/48, lastSound(on));
+  CHECK(abs(first/48-73)<=2 && abs(lastSound(on)-473)<=3, "delayed like sound in air, and the end isn't cut off");
+  std::vector<float> joint(on.begin()+first+960,on.begin()+(473-10)*48); float amp=0; for(float v:joint) amp=std::max(amp,fabsf(v));
+  CHECK(maxStep(joint)<amp*2*3.14159f*300/48000*1.1f, "no click where our tail takes over from Mumble");
+  // the speaker comes towards us at 10 m/s while talking; measured once the motion is steady
+  std::atomic<bool> done{false}; const auto t0=std::chrono::steady_clock::now();
+  std::thread mover([&]{ while(!done){ float s=std::chrono::duration<float>(std::chrono::steady_clock::now()-t0).count(); bjornAt(std::max(1.f,29-10*s)); std::this_thread::sleep_for(10ms);} });
+  auto run=mixVoice(h,2,250,&mod); done=true; mover.join();
+  auto cycles=[&](int a,int b){ int n=0,f=-1,l=-1; for(int i=a*48;i<b*48;i++) if(run[i-1]<=0&&run[i]>0){ if(f<0)f=i; else n++; l=i; } return n*48000.0/(l-f); };
+  double hz=cycles(1500,2500); printf("        300 Hz voice approaching at 10 m/s: %.1f Hz (expected %.1f)\n", hz, 300*(1+10/343.0));
+  CHECK(fabs(hz-300*(1+10/343.0))<1.5, "pitch rises while someone approaches");
+  srv.doppler=255; { std::lock_guard<std::mutex> l(srv.m); srv.players=before; } std::this_thread::sleep_for(300ms);
 }
 
 // Several Valheim servers in one channel description: the plugin follows the player between them.

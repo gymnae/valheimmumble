@@ -28,7 +28,7 @@ struct Endpoint {
 
 struct RadioOverrides {
 	std::optional< bool > enabled, squelch, keepVolume;
-	std::optional< float > start, full, noise, drive, crackle, radioVolume, maxBoost;
+	std::optional< float > start, full, noise, drive, crackle, radioVolume, maxBoost, doppler;
 
 	void applyTo(RadioConfig &c) const;
 };

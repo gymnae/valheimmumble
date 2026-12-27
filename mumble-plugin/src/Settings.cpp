@@ -92,6 +92,13 @@ namespace {
 ; maxBoost = 4         ; limit for how much the plugin may amplify a voice to
 ;                      ; undo Mumble's fade (useful: 1 - 20)
 ;
+; --- motion ---
+; doppler = 1          ; pitch rises when someone comes towards you fast and falls
+;                      ; when they move away. 0 = off, 1 = realistic, up to 3 =
+;                      ; exaggerated. Voices arrive as late as sound would: about
+;                      ; 3 ms per meter, at most 150 ms. Radio voices keep the
+;                      ; delay but have no pitch shift.
+;
 ; Matching Mumble settings (Settings > Audio Output > Positional Audio), so
 ; Mumble and the plugin agree and nothing needs amplifying:
 ;   Minimum Distance = 2 m, Maximum Distance = `start` (30 m),
@@ -111,6 +118,7 @@ void RadioOverrides::applyTo(RadioConfig &c) const {
 	if (crackle) c.crackle = *crackle;
 	if (radioVolume) c.radioVolume = *radioVolume;
 	if (maxBoost) c.maxBoost = *maxBoost;
+	if (doppler) c.doppler = *doppler;
 }
 
 namespace {
@@ -271,6 +279,7 @@ LocalSettings parseIni(const std::string &content) {
 			else if (key == "crackle") r.crackle = toFloat(val);
 			else if (key == "radiovolume") r.radioVolume = toFloat(val);
 			else if (key == "maxboost") r.maxBoost = toFloat(val);
+			else if (key == "doppler") r.doppler = toFloat(val);
 		}
 	}
 	return s;

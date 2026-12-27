@@ -6,7 +6,7 @@
 //   server -> client  SNAPSHOT  u32 'VHS1' | u16 version | u16 flags
 //                               str context
 //                               f32 radioStart, radioFull, noise, drive, crackle, radioVolume, maxBoost
-//                               u8 enabled, squelch, keepVolume, reserved
+//                               u8 enabled, squelch, keepVolume, doppler (see decodeDoppler)
 //                               u16 count, then per player: str name | f32[3] position (eye) | f32[3] facing
 //
 //   str = u16 byte length + UTF-8
@@ -42,7 +42,13 @@ struct RadioConfig {
 	bool keepVolume   = true;
 	float radioVolume = 0.7f;
 	float maxBoost    = 4.f;
+	float doppler     = 1.f; // 0 = off, 1 = realistic
 };
+
+// The doppler byte: 0 = not set by the server (older mods), 255 = off, otherwise strength * 50.
+inline float decodeDoppler(uint8_t b) {
+	return b == 0 ? RadioConfig().doppler : b == 255 ? 0.f : b / 50.f;
+}
 
 struct PlayerPose {
 	float pos[3];
@@ -159,15 +165,16 @@ inline bool parseSnapshot(const uint8_t *data, size_t len, Snapshot &out) {
 		return false;
 	}
 	RadioConfig &c = out.radio;
-	uint8_t enabled, squelch, keepVolume, reserved;
+	uint8_t enabled, squelch, keepVolume, doppler;
 	if (!r.get(c.start) || !r.get(c.full) || !r.get(c.noise) || !r.get(c.drive) || !r.get(c.crackle)
 		|| !r.get(c.radioVolume) || !r.get(c.maxBoost) || !r.get(enabled) || !r.get(squelch) || !r.get(keepVolume)
-		|| !r.get(reserved) || !r.get(count)) {
+		|| !r.get(doppler) || !r.get(count)) {
 		return false;
 	}
 	c.enabled    = enabled != 0;
 	c.squelch    = squelch != 0;
 	c.keepVolume = keepVolume != 0;
+	c.doppler    = decodeDoppler(doppler);
 	out.players.clear();
 	out.players.reserve(count);
 	for (uint16_t i = 0; i < count; ++i) {

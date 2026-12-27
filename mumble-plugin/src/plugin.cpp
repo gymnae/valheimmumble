@@ -15,6 +15,7 @@
 
 #include "MumblePlugin.h"
 
+#include "Doppler.h"
 #include "Protocol.h"
 #include "RadioFx.h"
 #include "Settings.h"
@@ -92,10 +93,17 @@ mumble_plugin_id_t g_id = 0;
 bool g_apiValid         = false;
 
 // ---- latest snapshot from each Valheim server (written by its connection thread) ----
+struct PlayerTrack : vr::PlayerPose {
+	float slowPos[3] = {}; // position low-passed over kVelocityTau; its lag gives the velocity
+	float vel[3]     = {}; // m/s
+	uint64_t epoch   = 0;  // changes when the player jumps instead of moving
+};
+constexpr float kVelocityTau = 0.5f;
+
 struct SnapshotState {
 	std::string context;
 	vr::RadioConfig radio;
-	std::unordered_map< std::string, vr::PlayerPose > players; // key: normalized character name
+	std::unordered_map< std::string, PlayerTrack > players; // key: normalized character name
 	Clock::time_point time;
 	bool valid = false;
 	// The name we were found under in the last snapshot (empty: not on this server), and since when.
@@ -149,6 +157,20 @@ struct Lookahead {
 	double last   = -1;
 };
 std::unordered_map< mumble_userid_t, Lookahead > g_lookahead;
+// Doppler: the delayed voice, and what is needed to finish it after Mumble has dropped the speaker.
+struct AirVoice {
+	vr::DopplerVoice doppler;
+	vr::MixProbe probe;
+	std::vector< float > block; // the last block (plus lookahead) as handed to Mumble
+	bool fetched      = false;  // Mumble played this voice in the current mix
+	bool tailStarted  = false;
+	uint16_t channels = 1;
+	uint32_t rate     = 48000;
+	float wet = 0.f, comp = 1.f;
+	vr::RadioParams params;
+};
+static_assert(vr::MixProbe::kOffsets == kMumbleLookahead + 1);
+std::unordered_map< mumble_userid_t, AirVoice > g_air;
 std::atomic< bool > g_resetVoices{ false };
 
 // ---- strings handed to Mumble from fetchPositionalData (serialized by Mumble's lock) ----
@@ -316,10 +338,34 @@ bool sendAll(socket_t s, const std::vector< uint8_t > &data) {
 	return true;
 }
 
+// Carries a player's velocity over from the previous snapshot, `dt` seconds ago.
+void trackMotion(PlayerTrack &p, const PlayerTrack *prev, float dt) {
+	static std::atomic< uint64_t > epochs{ 0 };
+	bool jumped = !prev;
+	if (prev) {
+		const float dx = p.pos[0] - prev->pos[0], dy = p.pos[1] - prev->pos[1], dz = p.pos[2] - prev->pos[2];
+		jumped = std::sqrt(dx * dx + dy * dy + dz * dz) > std::max(15.f, 120.f * dt); // teleport, respawn
+	}
+	if (jumped) {
+		p.epoch = ++epochs;
+		std::memcpy(p.slowPos, p.pos, sizeof(p.slowPos));
+		return;
+	}
+	p.epoch       = prev->epoch;
+	const float e = std::exp(-dt / kVelocityTau);
+	// How far slowPos trails behind at 1 m/s. (Deriving the velocity from that, not from two positions,
+	// keeps it sane when delayed snapshots arrive back to back.)
+	const float lag = dt > 1e-3f ? dt * e / (1.f - e) : kVelocityTau;
+	for (int i = 0; i < 3; ++i) {
+		p.slowPos[i] = p.pos[i] + (prev->slowPos[i] - p.pos[i]) * e;
+		p.vel[i]     = dt < 1.f ? (p.pos[i] - p.slowPos[i]) / lag : 0.f;
+	}
+}
+
 void storeSnapshot(SnapshotState &state, vr::Snapshot &&snap) {
-	std::unordered_map< std::string, vr::PlayerPose > players;
+	std::unordered_map< std::string, PlayerTrack > players;
 	for (auto &p : snap.players) {
-		players[vr::normalizeName(p.name)] = p.pose;
+		static_cast< vr::PlayerPose & >(players[vr::normalizeName(p.name)]) = p.pose;
 	}
 	std::string me;
 	{
@@ -330,10 +376,16 @@ void storeSnapshot(SnapshotState &state, vr::Snapshot &&snap) {
 		me.clear();
 	}
 	std::lock_guard< std::mutex > lock(g_snapMtx);
+	const auto now = Clock::now();
+	const float dt = std::chrono::duration< float >(now - state.time).count();
+	for (auto &entry : players) {
+		const auto prev = state.players.find(entry.first);
+		trackMotion(entry.second, prev == state.players.end() ? nullptr : &prev->second, dt);
+	}
 	state.context = std::move(snap.context);
 	state.radio   = snap.radio;
 	state.players = std::move(players);
-	state.time    = Clock::now();
+	state.time    = now;
 	state.valid   = true;
 	if (me != state.selfName) {
 		state.selfName  = me;
@@ -799,7 +851,7 @@ void workerLoop() {
 
 // Looks up the local player's pose; returns the snapshot of the server they're on, or null.
 // Caller holds g_snapMtx.
-const SnapshotState *findSelf(Clock::time_point now, vr::PlayerPose &out) {
+const SnapshotState *findSelf(Clock::time_point now, PlayerTrack &out) {
 	std::string me;
 	{
 		std::lock_guard< std::mutex > lock(g_idMtx);
@@ -944,14 +996,14 @@ uint8_t mumble_initPositionalData(const char *const *, const uint64_t *, size_t)
 	// The game runs vanilla, so we don't look for its process: we're linked whenever the server
 	// reports our character.
 	std::lock_guard< std::mutex > lock(g_snapMtx);
-	vr::PlayerPose me;
+	PlayerTrack me;
 	return findSelf(Clock::now(), me) ? MUMBLE_PDEC_OK : MUMBLE_PDEC_ERROR_TEMP;
 }
 
 bool mumble_fetchPositionalData(float *avatarPos, float *avatarDir, float *avatarAxis, float *cameraPos,
 								float *cameraDir, float *cameraAxis, const char **context, const char **identity) {
 	std::lock_guard< std::mutex > lock(g_snapMtx);
-	vr::PlayerPose me;
+	PlayerTrack me;
 	const SnapshotState *snap = findSelf(Clock::now(), me);
 	if (!snap) {
 		for (float *v : { avatarPos, avatarDir, avatarAxis, cameraPos, cameraDir, cameraAxis }) {
@@ -1024,6 +1076,7 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	if (g_resetVoices.exchange(false)) {
 		g_voices.clear();
 		g_lookahead.clear();
+		g_air.clear();
 	}
 	const auto now = Clock::now();
 
@@ -1046,12 +1099,14 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	vr::RadioConfig cfg;
 	float wet = 0.f, distance = 0.f;
 	bool matched = false;
+	vr::MotionSample motion;
 	{
 		std::lock_guard< std::mutex > lock(g_snapMtx);
-		vr::PlayerPose me;
+		PlayerTrack me;
 		const SnapshotState *snap = findSelf(now, me);
 		if (!snap) {
 			g_lookahead.erase(userID);
+			g_air.erase(userID);
 			return false;
 		}
 		cfg = snap->radio;
@@ -1064,6 +1119,13 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 			distance       = std::sqrt(dx * dx + dy * dy + dz * dz);
 			wet            = vr::radioAmount(distance, cfg.start, std::max(cfg.full, cfg.start));
 			matched        = true;
+			for (int i = 0; i < 3; ++i) {
+				motion.pos[i] = it->second.pos[i] - me.pos[i];
+				motion.vel[i] = it->second.vel[i] - me.vel[i];
+			}
+			motion.time  = std::chrono::duration< double >(snap->time.time_since_epoch()).count();
+			motion.age   = std::chrono::duration< float >(now - snap->time).count();
+			motion.epoch = it->second.epoch * 1000003u + me.epoch;
 		}
 	}
 	reportSpeaker(userID, speakerName, matched, distance, cfg);
@@ -1071,6 +1133,7 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 					 channelCount, sampleRate);
 	if (!cfg.enabled) {
 		g_lookahead.erase(userID);
+		g_air.erase(userID);
 		return false;
 	}
 
@@ -1094,7 +1157,18 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	Lookahead &la         = g_lookahead[userID];
 	const double nowSec   = nowSeconds();
 	const double frameSec = sampleRate ? static_cast< double >(sampleCount) / sampleRate : 0.01;
-	if (la.last < 0 || nowSec - la.last > std::max(0.05, 3 * frameSec + 0.02)) {
+	const bool newBuffer  = la.last < 0 || nowSec - la.last > std::max(0.05, 3 * frameSec + 0.02);
+	AirVoice *air         = nullptr;
+	if (matched && cfg.doppler > 0.f && channelCount <= 2) {
+		air = &g_air[userID];
+		if (!air->doppler.hasTail() || (newBuffer && !air->tailStarted)) {
+			air->doppler.restart();
+			air->probe.reset();
+		}
+	} else {
+		g_air.erase(userID);
+	}
+	if (newBuffer || (air && air->tailStarted)) {
 		la.done = 0; // a new buffer: nothing in it has been processed yet
 	}
 	la.last                  = nowSec;
@@ -1104,7 +1178,7 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	float *const start       = pcm + static_cast< size_t >(skip) * channelCount;
 
 	auto vit = g_voices.find(userID);
-	if (!ownsVolume && wet <= 0.f && (vit == g_voices.end() || vit->second.currentWet() < 1e-4f)) {
+	if (!air && !ownsVolume && wet <= 0.f && (vit == g_voices.end() || vit->second.currentWet() < 1e-4f)) {
 		// Close by, nothing to change and not fading out of radio mode: leave the audio untouched.
 		if (vit != g_voices.end()) {
 			vit->second.process(start, todo, channelCount, sampleRate, 0.f, 1.f, nowSec, {});
@@ -1118,7 +1192,52 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	params.drive   = cfg.drive;
 	params.crackle = cfg.crackle;
 	params.squelch = cfg.squelch;
+	if (air) {
+		air->doppler.process(start, todo, channelCount, sampleRate, motion, { cfg.doppler, cfg.start, cfg.full });
+	}
 	g_voices[userID].process(start, todo, channelCount, sampleRate, wet, comp, nowSec, params);
 	la.done = ahead;
+	if (air) {
+		air->block.assign(pcm, pcm + static_cast< size_t >(sampleCount + ahead) * channelCount);
+		air->fetched     = true;
+		air->tailStarted = false;
+		air->channels    = channelCount;
+		air->rate        = sampleRate;
+		air->wet         = wet;
+		air->comp        = comp;
+		air->params      = params;
+	}
 	return true;
+}
+
+// Called once per mix, after every voice was fetched, also when nobody talks. Mumble drops a voice as soon
+// as its transmission ends; with Doppler its last syllable is still on its way then, so we play the rest.
+bool mumble_onAudioOutputAboutToPlay(float *mix, uint32_t frames, uint16_t channels, uint32_t rate) {
+	bool modified = false;
+	for (auto &entry : g_air) {
+		AirVoice &air = entry.second;
+		if (air.fetched) {
+			air.fetched = false;
+			if (rate == air.rate
+				&& air.block.size() == static_cast< size_t >(frames) * air.channels + kMumbleLookahead) {
+				air.probe.observe(air.block.data(), air.channels, mix, channels, frames, static_cast< float >(rate));
+			}
+			continue;
+		}
+		if (!air.doppler.hasTail() || rate != air.rate || air.block.size() < kMumbleLookahead) {
+			continue;
+		}
+		// Same layout as Mumble's buffer: the already processed lookahead of the previous block comes first.
+		air.tailStarted = true;
+		float lookahead[kMumbleLookahead];
+		std::copy(air.block.end() - kMumbleLookahead, air.block.end(), lookahead);
+		air.block.resize(static_cast< size_t >(frames) * air.channels + kMumbleLookahead);
+		std::copy(lookahead, lookahead + kMumbleLookahead, air.block.begin());
+		float *const fresh = air.block.data() + kMumbleLookahead;
+		air.doppler.processTail(fresh, frames);
+		g_voices[entry.first].process(fresh, frames, air.channels, rate, air.wet, air.comp, nowSeconds(), air.params);
+		air.probe.add(air.block.data(), air.channels, mix, channels, frames);
+		modified = true;
+	}
+	return modified;
 }

@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
 	}
 	const bool ok = s.context == "valheim-abc123" && s.players.size() == 2 && s.players[1].name == "Ægir Þórsson"
 					&& s.players[1].pose.pos[2] == 900.25f && r.start == 25 && r.full == 70 && !r.squelch
-					&& r.maxBoost == 6;
+					&& r.maxBoost == 6 && r.doppler == 1.5f;
 	std::printf(ok ? "OK\n" : "FAIL values\n");
 	return ok ? 0 : 1;
 }

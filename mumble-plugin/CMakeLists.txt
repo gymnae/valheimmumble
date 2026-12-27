@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-add_library(valheim_radio SHARED src/plugin.cpp src/RadioFx.cpp src/Settings.cpp)
+add_library(valheim_radio SHARED src/plugin.cpp src/Doppler.cpp src/RadioFx.cpp src/Settings.cpp)
 target_include_directories(valheim_radio PRIVATE include src)
 
 if(WIN32)
@@ -23,5 +23,5 @@ else()
 endif()
 
 # Offline listening test: renders a WAV with the effect swept from 0 m to 100 m.
-add_executable(radio_demo tools/radio_demo.cpp src/RadioFx.cpp)
+add_executable(radio_demo tools/radio_demo.cpp src/Doppler.cpp src/RadioFx.cpp)
 target_include_directories(radio_demo PRIVATE src)

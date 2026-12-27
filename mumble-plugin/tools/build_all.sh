@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="${1:-../dist/valheim_radio.mumble_plugin}"
 ZIG="${ZIG:-python3 -m ziglang}"
-SRC="src/plugin.cpp src/RadioFx.cpp src/Settings.cpp"
+SRC="src/plugin.cpp src/Doppler.cpp src/RadioFx.cpp src/Settings.cpp"
 FLAGS="-std=c++17 -O2 -shared -fvisibility=hidden -Iinclude -Isrc"
 B=build/cross
 rm -rf "$B"

@@ -10,7 +10,7 @@ if (args[0] == "snapshot")
     var ms = new MemoryStream();
     var w = new BinaryWriter(ms, Encoding.UTF8);
     var radio = new WireRadio { Enabled = true, Squelch = false, KeepVolume = true, Start = 25, Full = 70,
-        Noise = 0.05f, Drive = 3, Crackle = 0.5f, RadioVolume = 0.8f, MaxBoost = 6 };
+        Noise = 0.05f, Drive = 3, Crackle = 0.5f, RadioVolume = 0.8f, MaxBoost = 6, Doppler = 1.5f };
     var players = new List<WirePlayer> {
         new WirePlayer { Name = "Ragnar", Px = 10, Py = 31.6f, Pz = 5, Dx = 0, Dy = 0, Dz = 1 },
         new WirePlayer { Name = "Ægir Þórsson", Px = -120.5f, Py = 40, Pz = 900.25f, Dx = 1, Dy = 0, Dz = 0 },

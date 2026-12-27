@@ -40,6 +40,15 @@ Valheim server + mod ──TCP 47812, ~15×/s: every player's name, position, fa
     to Mumble's *Minimum Distance*, a gentle fade down to `RadioVolume` at `StartDistance`, then
     `RadioVolume` whatever the distance. Mumble's *Maximum Distance* then barely matters.
 
+- **Doppler effect:** voices rise in pitch while someone comes towards you and drop as they move away.
+  At running speed it's subtle (about a third of a semitone), at 25 m/s it's clearly audible.
+  - It works like real sound: each voice is delayed by its distance divided by the speed of sound, and the
+    changing delay shifts the pitch. So nearby voices arrive up to 87 ms later (at 30 m).
+  - Radio has no Doppler shift. It fades out as the radio effect fades in, and radio voices keep a
+    constant delay of about 131 ms.
+  - It is on by default and only needs the listener's plugin. The server's `Doppler` option or `doppler`
+    in the ini turns it off (0) or exaggerates it (up to 3).
+
 ## Server admin setup
 
 1. Install [BepInExPack Valheim](https://thunderstore.io/c/valheim/p/denikson/BepInExPack_Valheim/) on the
@@ -125,6 +134,7 @@ name = Ragnar                    ; your character, if your Mumble name differs
 ;[radio]
 ;start = 40                       ; any radio setting, for you only
 ;squelch = off
+;doppler = 0                      ; no Doppler effect and no added delay
 ```
 
 ## Building
@@ -158,11 +168,13 @@ mumble-plugin/tools/build_all.sh   # -> dist/valheim_radio.mumble_plugin (a path
 
 - the plugin end to end, with a fake Mumble API and a fake Valheim server: discovery, wrong key, name
   matching and announcements, radio effect, unlinking, following a player between several servers;
+- the Doppler effect: pitch with jittery position updates, teleports, ends of transmissions;
 - a radio render;
 - the server mod's real C# serializer against the plugin's C++ parser.
 
 **Hearing the effect:** `radio_demo out.wav [voice.wav]` renders a voice walking from 0 to 100 m. See
-`dist/radio_demo_0-100m.wav` (synthetic voice).
+`dist/radio_demo_0-100m.wav` (synthetic voice). `radio_demo --pass out.wav [speed] [strength] [voice.wav]`
+renders someone passing by with the Doppler effect.
 
 ## Limitations
 

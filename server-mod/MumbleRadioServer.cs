@@ -42,6 +42,7 @@ namespace ValheimMumbleRadio
         private ConfigEntry<bool> _keepVolume;
         private ConfigEntry<float> _radioVolume;
         private ConfigEntry<float> _maxBoost;
+        private ConfigEntry<float> _doppler;
 
         private TcpListener _listener;
         private readonly List<Client> _clients = new List<Client>();
@@ -96,6 +97,9 @@ namespace ValheimMumbleRadio
                     new AcceptableValueRange<float>(0.05f, 1.5f)));
             _maxBoost = Config.Bind("Radio", "MaxBoost", 4f,
                 new ConfigDescription("Safety cap for the KeepVolume gain.", new AcceptableValueRange<float>(1f, 20f)));
+            _doppler = Config.Bind("Radio", "Doppler", 1f,
+                new ConfigDescription("Doppler effect for nearby voices: 0 = off, 1 = realistic, up to 3 = exaggerated. " +
+                    "Delays voices by about 3 ms per meter, like sound in air.", new AcceptableValueRange<float>(0f, 3f)));
 
             _writer = new BinaryWriter(_frame, Encoding.UTF8);
             _port.SettingChanged += (s, e) => Restart();
@@ -368,6 +372,7 @@ namespace ValheimMumbleRadio
                 Crackle = _crackle.Value,
                 RadioVolume = _radioVolume.Value,
                 MaxBoost = _maxBoost.Value,
+                Doppler = _doppler.Value,
             };
             Wire.WriteSnapshot(_frame, _writer, _context.Value, radio, _players);
             length = (int)_frame.Length;

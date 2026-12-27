@@ -8,7 +8,7 @@ P="$ROOT/mumble-plugin"
 
 echo "== building plugin"
 g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -I"$P/include" -I"$P/src" \
-    "$P/src/plugin.cpp" "$P/src/RadioFx.cpp" "$P/src/Settings.cpp" -o "$OUT/libvalheim_radio.so" -pthread
+    "$P/src/plugin.cpp" "$P/src/Doppler.cpp" "$P/src/RadioFx.cpp" "$P/src/Settings.cpp" -o "$OUT/libvalheim_radio.so" -pthread
 
 echo "== plugin end-to-end (fake Mumble + fake Valheim server)"
 g++ -std=c++17 -O1 -I"$P/include" -I"$P/src" "$ROOT/tests/plugin_harness.cpp" "$P/src/Settings.cpp" \
@@ -25,9 +25,14 @@ wait "$MULTI" || RC=$?
 cat "$OUT/multi.log"
 [ "$RC" = 0 ]
 
+echo "== doppler effect"
+g++ -std=c++17 -O2 -Wall -I"$P/src" "$ROOT/tests/doppler_test.cpp" "$P/src/Doppler.cpp" -o "$OUT/doppler_test"
+"$OUT/doppler_test"
+
 echo "== radio effect render"
-g++ -std=c++17 -O2 -I"$P/src" "$P/tools/radio_demo.cpp" "$P/src/RadioFx.cpp" -o "$OUT/radio_demo"
+g++ -std=c++17 -O2 -I"$P/src" "$P/tools/radio_demo.cpp" "$P/src/Doppler.cpp" "$P/src/RadioFx.cpp" -o "$OUT/radio_demo"
 "$OUT/radio_demo" "$OUT/demo.wav"
+"$OUT/radio_demo" --pass "$OUT/pass.wav"
 
 if command -v dotnet >/dev/null; then
     echo "== C# (server mod) <-> C++ (plugin) wire format"

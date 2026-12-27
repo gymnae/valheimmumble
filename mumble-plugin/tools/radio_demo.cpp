@@ -3,9 +3,13 @@
 //   radio_demo out.wav                 -> synthetic "voice", speaker walks from 0 m to 100 m
 //   radio_demo out.wav in.wav          -> your own 16-bit PCM WAV (mono or stereo, any rate)
 //   radio_demo out.wav in.wav 30 60    -> custom radio start / full distances
+//   radio_demo --pass out.wav [speed] [strength] [in.wav]
+//                                      -> Doppler: someone passes 3 m from you at `speed` m/s (default 25),
+//                                         stereo; strength 1 = realistic, 0 = off
 //
 // Prints the output level per distance band so the transition can be sanity-checked.
 
+#include "Doppler.h"
 #include "RadioFx.h"
 
 #include <cmath>
@@ -127,9 +131,67 @@ Wav synthVoice(float seconds) {
 	return w;
 }
 
+int renderPass(int argc, char **argv) {
+	if (argc < 3) {
+		std::fprintf(stderr, "usage: %s --pass out.wav [speed_mps] [strength] [in.wav]\n", argv[0]);
+		return 1;
+	}
+	const float speed = argc > 3 ? std::fmax(0.5f, std::strtof(argv[3], nullptr)) : 25.f;
+	vr::DopplerParams dp;
+	dp.strength = argc > 4 ? std::strtof(argv[4], nullptr) : 1.f;
+	const float seconds = 2.f * 60.f / speed; // from 60 m on the left to 60 m on the right
+	Wav in;
+	if (argc > 5) {
+		if (!readWav(argv[5], in)) {
+			std::fprintf(stderr, "could not read %s\n", argv[5]);
+			return 1;
+		}
+	} else {
+		in = synthVoice(seconds);
+	}
+	Wav out;
+	out.rate     = in.rate;
+	out.channels = 2;
+	vr::DopplerVoice doppler;
+	vr::RadioVoice radio;
+	const uint32_t block = in.rate / 100;
+	const size_t total   = in.data.size() / in.channels;
+	std::vector< float > pcm(block);
+	for (size_t f0 = 0; f0 + block <= total && f0 < seconds * in.rate; f0 += block) {
+		for (uint32_t i = 0; i < block; ++i) {
+			pcm[i] = in.data[(f0 + i) * in.channels];
+		}
+		const double t = static_cast< double >(f0) / in.rate;
+		vr::MotionSample m;
+		m.pos[0] = -60.f + speed * static_cast< float >(t);
+		m.pos[2] = 3.f;
+		m.vel[0] = speed;
+		m.time   = t + 1;
+		const float d = std::hypot(m.pos[0], m.pos[2]);
+		if (dp.strength > 0.f) {
+			doppler.process(pcm.data(), block, 1, in.rate, m, dp);
+		}
+		// Roughly the plugin's volume curve and a simple left/right pan.
+		const float gain = std::pow(0.7f, std::fmin(1.f, std::fmax(0.f, (d - 2.f) / 28.f)));
+		radio.process(pcm.data(), block, 1, in.rate, vr::radioAmount(d, dp.start, dp.full), gain, t, {});
+		const float pan = m.pos[0] / d;
+		for (float v : pcm) {
+			out.data.push_back(v * (0.625f - 0.375f * pan));
+			out.data.push_back(v * (0.625f + 0.375f * pan));
+		}
+	}
+	std::printf("passing at %.0f m/s, doppler strength %.1f: pitch %+.1f%% while approaching, then %+.1f%%\n", speed,
+				dp.strength, 100.f * dp.strength * speed / vr::kSpeedOfSound,
+				-100.f * dp.strength * speed / vr::kSpeedOfSound);
+	return writeWav(argv[2], out) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+	if (argc >= 2 && !std::strcmp(argv[1], "--pass")) {
+		return renderPass(argc, argv);
+	}
 	if (argc < 2) {
 		std::fprintf(stderr, "usage: %s out.wav [in.wav] [start_m full_m]\n", argv[0]);
 		return 1;
