@@ -36,7 +36,7 @@ struct RadioOverrides {
 
 struct LocalSettings {
 	std::vector< Endpoint > servers; // [server] address/key
-	std::string characterName;       // [player] name
+	std::vector< std::string > characterNames; // [player] name, best first
 	RadioOverrides radio;            // [radio] ...
 	Hotkey toggleRadio;              // [hotkeys] toggleRadio
 	std::string badHotkey;           // what it said, if we didn't understand it

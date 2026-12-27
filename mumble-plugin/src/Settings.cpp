@@ -54,8 +54,10 @@ namespace {
 ; address = play.example.com:47812,47813,other.example.com:47812
 
 [player]
-; Your Valheim character name, only needed if your Mumble name is different.
-; name =
+; Your character names, only needed where they differ from your Mumble name.
+; Several names (other characters, other games) are separated by commas. The
+; plugin uses the first one it finds in the game, and your Mumble name last.
+; name = Ragnar, Bjorn
 
 [radio]
 ; How far-away players sound. The server admin sets these for everyone; a value
@@ -275,7 +277,14 @@ LocalSettings parseIni(const std::string &content) {
 				}
 			}
 		} else if (section == "player" && key == "name") {
-			s.characterName = val;
+			// several, separated by commas or on lines of their own
+			std::istringstream list(val);
+			for (std::string name; std::getline(list, name, ',');) {
+				const size_t b = name.find_first_not_of(" \t"), e = name.find_last_not_of(" \t");
+				if (b != std::string::npos) {
+					s.characterNames.push_back(name.substr(b, e - b + 1));
+				}
+			}
 		} else if (section == "hotkeys" && key == "toggleradio") {
 			const auto h  = parseHotkey(val);
 			s.toggleRadio = h.value_or(Hotkey());

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -88,6 +89,7 @@ constexpr auto kReconnectDelay   = std::chrono::seconds(3);
 constexpr auto kMumbleInterval   = std::chrono::seconds(1);
 constexpr auto kSettingsInterval = std::chrono::seconds(2);
 constexpr auto kAnnounceInterval = std::chrono::seconds(5);
+constexpr auto kAskedTimeout     = std::chrono::seconds(10);
 constexpr int kConnectTimeoutMs  = 3000;
 
 MumbleAPI g_api;
@@ -124,9 +126,14 @@ std::mutex g_snapMtx;                                      // may be held while 
 std::vector< std::shared_ptr< Connection > > g_connections; // guarded by g_snapMtx
 
 // ---- identities and settings (written by worker / main thread) ----
+struct MyName {
+	std::string key; // normalized
+	std::string display;
+};
 struct Identity {
-	std::string myName; // normalized character name we look ourselves up by
-	std::string myDisplayName;
+	// The names to look for ourselves under, best first: the one from the ini, then the Mumble name. A player's
+	// character may be called differently from one game to the next.
+	std::vector< MyName > myNames;
 	std::unordered_map< mumble_userid_t, std::string > mumbleNames; // normalized Mumble names
 	std::unordered_map< mumble_userid_t, std::string > announced;   // normalized announced character names
 	vr::RadioOverrides overrides;
@@ -179,6 +186,8 @@ std::atomic< bool > g_resetVoices{ false };
 // ---- strings handed to Mumble from fetchPositionalData (serialized by Mumble's lock) ----
 std::string g_ctxOut, g_idOut;
 
+std::atomic< Clock::rep > g_askedAt{ 0 }; // when Mumble last asked for our position
+
 std::atomic< bool > g_stop{ false };
 std::thread g_netThread, g_workerThread, g_hotkeyThread;
 
@@ -212,15 +221,27 @@ std::string addrLabel(const vr::Endpoint &ep) {
 	return ep.host + ":" + std::to_string(ep.port);
 }
 
+// The first of our names that is on this server, or null.
+template< typename Players > const MyName *findMe(const Players &players, const std::vector< MyName > &names) {
+	for (const MyName &n : names) {
+		if (players.count(n.key) != 0) {
+			return &n;
+		}
+	}
+	return nullptr;
+}
+
+std::vector< MyName > myNames() {
+	std::lock_guard< std::mutex > lock(g_idMtx);
+	return g_ident.myNames;
+}
+
 // The server the local player is on, or null. A server that lost our connection may list us for a
 // while after we joined another one, so the server we appeared on last wins. Caller holds g_snapMtx.
-const Connection *activeConnection(Clock::time_point now, const std::string &me) {
+const Connection *activeConnection(Clock::time_point now, const std::vector< MyName > &names) {
 	const Connection *best = nullptr;
-	if (me.empty()) {
-		return best;
-	}
 	for (const auto &c : g_connections) {
-		if (snapFresh(c->snap, now) && c->snap.players.count(me) != 0
+		if (snapFresh(c->snap, now) && findMe(c->snap.players, names)
 			&& (!best || c->snap.selfSince > best->snap.selfSince)) {
 			best = c.get();
 		}
@@ -374,14 +395,9 @@ void storeSnapshot(SnapshotState &state, vr::Snapshot &&snap) {
 	for (auto &p : snap.players) {
 		static_cast< vr::PlayerPose & >(players[vr::normalizeName(p.name)]) = p.pose;
 	}
-	std::string me;
-	{
-		std::lock_guard< std::mutex > lock(g_idMtx);
-		me = g_ident.myName;
-	}
-	if (players.count(me) == 0) {
-		me.clear();
-	}
+	const std::vector< MyName > names = myNames();
+	const MyName *found               = findMe(players, names);
+	const std::string me              = found ? found->key : "";
 	std::lock_guard< std::mutex > lock(g_snapMtx);
 	const auto now = Clock::now();
 	const float dt = std::chrono::duration< float >(now - state.time).count();
@@ -635,14 +651,10 @@ void checkPaSettings(const vr::RadioOverrides &overrides) {
 	}
 	vr::RadioConfig cfg;
 	{
-		std::string me;
-		{
-			std::lock_guard< std::mutex > lock(g_idMtx);
-			me = g_ident.myName;
-		}
-		const auto now = Clock::now();
+		const std::vector< MyName > names = myNames();
+		const auto now                    = Clock::now();
 		std::lock_guard< std::mutex > lock(g_snapMtx);
-		const Connection *server = activeConnection(now, me);
+		const Connection *server = activeConnection(now, names);
 		if (!server && g_connections.size() == 1 && snapFresh(g_connections[0]->snap, now)) {
 			server = g_connections[0].get(); // the only server: no need to wait until we're in the game
 		}
@@ -756,6 +768,10 @@ void workerLoop() {
 	vr::SettingsFile file;
 	vr::LocalSettings local;
 	auto nextMumble = Clock::now(), nextSettings = Clock::now(), nextAnnounce = Clock::now();
+	std::set< std::string > lastThere, named; // who is in the game while we aren't; whom we have told about
+	auto thereSince = Clock::now(), foundSince = Clock::now();
+	bool notAsked = false; // told that Mumble doesn't want our position
+	std::string announcedName;
 	std::string linkedTo; // address of the server we were last found on, empty if none
 	std::string lastNoServer;
 	MumbleView view;
@@ -788,7 +804,17 @@ void workerLoop() {
 			nextMumble = now + kMumbleInterval;
 			view       = readMumble();
 
-			const std::string display = !local.characterName.empty() ? local.characterName : view.selfName;
+			std::vector< MyName > names;
+			auto addName = [&](const std::string &name) {
+				const std::string key = vr::normalizeName(name);
+				if (!key.empty() && std::none_of(names.begin(), names.end(), [&](const MyName &n) { return n.key == key; })) {
+					names.push_back({ key, name });
+				}
+			};
+			for (const std::string &name : local.characterNames) {
+				addName(name);
+			}
+			addName(view.selfName);
 			std::vector< vr::Endpoint > servers;
 			if (!local.servers.empty()) {
 				servers = local.servers;
@@ -819,8 +845,7 @@ void workerLoop() {
 						 + list + (!local.servers.empty() ? " (from valheim_radio.ini)" : " (from channel description)"));
 			}
 			g_ident.endpoints     = std::move(servers);
-			g_ident.myDisplayName = display;
-			g_ident.myName        = vr::normalizeName(display);
+			g_ident.myNames       = std::move(names);
 			g_ident.mumbleNames   = view.names;
 			g_ident.overrides     = local.radio;
 			g_ident.toggleRadio   = local.toggleRadio;
@@ -829,33 +854,74 @@ void workerLoop() {
 			}
 		}
 
-		// Tell the others our character name if it differs from our Mumble name.
-		if (view.connected && !local.characterName.empty() && !view.others.empty() && now >= nextAnnounce) {
-			nextAnnounce   = now + kAnnounceInterval;
-			const auto msg = vr::makeNameAnnouncement(local.characterName);
-			g_api.sendData(g_id, view.conn, view.others.data(), view.others.size(), msg.data(), msg.size(),
-						   vr::kNameDataID);
-		}
-
+		const std::vector< MyName > names = myNames();
 		std::string server, me;
+		std::set< std::string > there; // everybody in the game, if we aren't
 		bool several = false;
-		{
-			std::lock_guard< std::mutex > lock(g_idMtx);
-			me = g_ident.myName;
-		}
 		{
 			std::lock_guard< std::mutex > lock(g_snapMtx);
 			several = g_connections.size() > 1;
-			if (const Connection *c = activeConnection(Clock::now(), me)) {
+			if (const Connection *c = activeConnection(now, names)) {
 				server = addrLabel(c->ep);
+				me     = findMe(c->snap.players, names)->display;
+			} else {
+				for (const auto &conn : g_connections) {
+					if (snapFresh(conn->snap, now)) {
+						for (const auto &p : conn->snap.players) {
+							there.insert(p.first);
+						}
+					}
+				}
+			}
+		}
+		// Tell the others our name if it differs from our Mumble name: the one we are in the game with, else our first.
+		// At once when it changes, because until then they look for the old one.
+		if (view.connected && !local.characterNames.empty() && !names.empty() && !view.others.empty()) {
+			const std::string &mine = me.empty() ? names[0].display : me;
+			if (mine != announcedName || now >= nextAnnounce) {
+				announcedName  = mine;
+				nextAnnounce   = now + kAnnounceInterval;
+				const auto msg = vr::makeNameAnnouncement(mine);
+				g_api.sendData(g_id, view.conn, view.others.data(), view.others.size(), msg.data(), msg.size(),
+							   vr::kNameDataID);
 			}
 		}
 		if (server != linkedTo) {
 			logMsg(!server.empty() ? "found you (\"" + me + "\") in the game" + (several ? " on " + server : "")
-										 + " - positional audio active"
-								   : "you are not in the game (or your character name differs from your Mumble name - "
-							"set it in valheim_radio.ini)");
-			linkedTo = server;
+								   : "you are not in the game any more");
+			linkedTo   = server;
+			foundSince = now;
+			notAsked   = false;
+			named.clear();
+		}
+
+		// Without this, a wrong name looks like a working connection on which nothing happens. Wait until the
+		// names have settled, and speak up again only when somebody new is there.
+		if (there != lastThere) {
+			lastThere  = there;
+			thereSince = now;
+		}
+		if (!names.empty() && now - thereSince > std::chrono::seconds(3)
+			&& !std::includes(named.begin(), named.end(), there.begin(), there.end())) {
+			named.insert(there.begin(), there.end());
+			std::string mine, others;
+			for (const MyName &n : names) {
+				mine += (mine.empty() ? "\"" : " or \"") + n.display + "\"";
+			}
+			for (const std::string &n : there) {
+				others += (others.empty() ? "\"" : ", \"") + n + "\"";
+			}
+			logMsg("nobody in the game is called " + mine + ". There are: " + others
+				   + ". If you are one of them, set that name in valheim_radio.ini");
+		}
+
+		// Mumble asks about every second while no plugin is linked, and all the time once we are.
+		if (!server.empty() && !notAsked && now - foundSince > kAskedTimeout
+			&& now.time_since_epoch().count() - g_askedAt.load() > Clock::duration(kAskedTimeout).count()) {
+			notAsked = true;
+			logMsg("WARNING: Mumble doesn't ask for your position, so there is no direction. In Settings > Plugins, turn on "
+				   "\"Link to Game and transmit position\", tick \"Positional audio\" for Valheim and untick it for the "
+				   "other plugins, such as Link");
 		}
 	}
 }
@@ -952,17 +1018,17 @@ bool mixBeep(float *mix, uint32_t frames, uint16_t channels, uint32_t rate) {
 
 // Looks up the local player's pose; returns the snapshot of the server they're on, or null.
 // Caller holds g_snapMtx.
-const SnapshotState *findSelf(Clock::time_point now, PlayerTrack &out) {
-	std::string me;
-	{
-		std::lock_guard< std::mutex > lock(g_idMtx);
-		me = g_ident.myName;
-	}
-	const Connection *c = activeConnection(now, me);
+const SnapshotState *findSelf(Clock::time_point now, PlayerTrack &out, std::string *name = nullptr) {
+	const std::vector< MyName > names = myNames();
+	const Connection *c               = activeConnection(now, names);
 	if (!c) {
 		return nullptr;
 	}
-	out = c->snap.players.at(me);
+	const MyName *me = findMe(c->snap.players, names);
+	out              = c->snap.players.at(me->key);
+	if (name) {
+		*name = me->display;
+	}
 	return &c->snap;
 }
 
@@ -1082,7 +1148,7 @@ MumbleStringWrapper mumble_getDescription() {
 				"Players beyond a configurable distance sound like they are talking over a radio.");
 }
 mumble_version_t mumble_getAPIVersion() { return MUMBLE_PLUGIN_API_VERSION; }
-mumble_version_t mumble_getVersion() { return { 2, 2, 0 }; }
+mumble_version_t mumble_getVersion() { return { 2, 3, 0 }; }
 
 void mumble_registerAPIFunctions(void *apiStruct) {
 	g_api      = MUMBLE_API_CAST(apiStruct);
@@ -1100,6 +1166,7 @@ uint32_t mumble_deactivateFeatures(uint32_t features) { return features; }
 uint8_t mumble_initPositionalData(const char *const *, const uint64_t *, size_t) {
 	// The game runs vanilla, so we don't look for its process: we're linked whenever the server
 	// reports our character.
+	g_askedAt = Clock::now().time_since_epoch().count();
 	std::lock_guard< std::mutex > lock(g_snapMtx);
 	PlayerTrack me;
 	return findSelf(Clock::now(), me) ? MUMBLE_PDEC_OK : MUMBLE_PDEC_ERROR_TEMP;
@@ -1107,9 +1174,10 @@ uint8_t mumble_initPositionalData(const char *const *, const uint64_t *, size_t)
 
 bool mumble_fetchPositionalData(float *avatarPos, float *avatarDir, float *avatarAxis, float *cameraPos,
 								float *cameraDir, float *cameraAxis, const char **context, const char **identity) {
+	g_askedAt = Clock::now().time_since_epoch().count();
 	std::lock_guard< std::mutex > lock(g_snapMtx);
 	PlayerTrack me;
-	const SnapshotState *snap = findSelf(Clock::now(), me);
+	const SnapshotState *snap = findSelf(Clock::now(), me, &g_idOut);
 	if (!snap) {
 		for (float *v : { avatarPos, avatarDir, avatarAxis, cameraPos, cameraDir, cameraAxis }) {
 			v[0] = v[1] = v[2] = 0.f;
@@ -1128,11 +1196,7 @@ bool mumble_fetchPositionalData(float *avatarPos, float *avatarDir, float *avata
 	std::memcpy(cameraPos, me.pos, 12);
 	std::memcpy(cameraDir, me.dir, 12);
 	std::memcpy(cameraAxis, up, 12);
-	g_ctxOut = snap->context;
-	{
-		std::lock_guard< std::mutex > idLock(g_idMtx);
-		g_idOut = g_ident.myDisplayName;
-	}
+	g_ctxOut  = snap->context;
 	*context  = g_ctxOut.c_str();
 	*identity = g_idOut.c_str();
 	return true;
@@ -1199,19 +1263,15 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	}
 	const auto now = Clock::now();
 
-	std::string speakerName;
+	std::string speakerName, mumbleName; // the announced one first, like our own
 	vr::RadioOverrides overrides;
 	{
 		std::lock_guard< std::mutex > lock(g_idMtx);
-		auto a = g_ident.announced.find(userID);
-		if (a != g_ident.announced.end()) {
-			speakerName = a->second;
-		} else {
-			auto m = g_ident.mumbleNames.find(userID);
-			if (m != g_ident.mumbleNames.end()) {
-				speakerName = m->second;
-			}
+		if (auto m = g_ident.mumbleNames.find(userID); m != g_ident.mumbleNames.end()) {
+			mumbleName = m->second;
 		}
+		auto a      = g_ident.announced.find(userID);
+		speakerName = a != g_ident.announced.end() ? a->second : mumbleName;
 		overrides = g_ident.overrides;
 	}
 
@@ -1231,6 +1291,12 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 		cfg = snap->radio;
 		overrides.applyTo(cfg);
 		auto it = speakerName.empty() ? snap->players.end() : snap->players.find(speakerName);
+		if (it == snap->players.end() && !mumbleName.empty()) {
+			it = snap->players.find(mumbleName);
+			if (it != snap->players.end()) {
+				speakerName = mumbleName;
+			}
+		}
 		if (it != snap->players.end()) {
 			const float dx = it->second.pos[0] - me.pos[0];
 			const float dy = it->second.pos[1] - me.pos[1];

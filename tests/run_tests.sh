@@ -14,15 +14,21 @@ echo "== plugin end-to-end (fake Mumble + fake Valheim server)"
 g++ -std=c++17 -O1 -I"$P/include" -I"$P/src" "$ROOT/tests/plugin_harness.cpp" "$P/src/Settings.cpp" "$P/src/Hotkey.cpp" \
     -o "$OUT/harness" -ldl -pthread
 mkdir -p "$OUT/xdg/Mumble"
-mkdir -p "$OUT/xdg-multi/Mumble"
+mkdir -p "$OUT/xdg-multi/Mumble" "$OUT/xdg-names/Mumble"
 XDG_CONFIG_HOME="$OUT/xdg-multi" "$OUT/harness" "$OUT/libvalheim_radio.so" multi >"$OUT/multi.log" 2>&1 &
 MULTI=$!
+XDG_CONFIG_HOME="$OUT/xdg-names" "$OUT/harness" "$OUT/libvalheim_radio.so" names >"$OUT/names.log" 2>&1 &
+NAMES=$!
 RC=0
 XDG_CONFIG_HOME="$OUT/xdg" "$OUT/harness" "$OUT/libvalheim_radio.so" || RC=$?
 
 echo "== several Valheim servers (ran alongside)"
 wait "$MULTI" || RC=$?
 cat "$OUT/multi.log"
+
+echo "== name in the ini and Mumble name (ran alongside)"
+wait "$NAMES" || RC=$?
+cat "$OUT/names.log"
 [ "$RC" = 0 ]
 
 echo "== doppler effect"

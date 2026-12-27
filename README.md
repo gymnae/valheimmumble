@@ -24,8 +24,8 @@ Valheim server + mod ──TCP 47812, ~15×/s: every player's name, position, fa
 - **Positions come from the server.** The dedicated server already knows every player's position
   (their character's ZDO). The mod streams all of them to every connected Mumble plugin.
 - **Players are matched by name.** Your Mumble username must equal your character name (case doesn't
-  matter). If it doesn't, set `name` in the plugin's ini file. The plugin then announces your character
-  name to the other players' plugins.
+  matter). If it doesn't, set `name` in the plugin's ini file, also several names separated by commas. The plugin uses
+  the first one that is in the game, your Mumble name last, and announces it to the other players' plugins.
 - **Zero-config discovery.** The admin puts a tag like `valheim-radio=vh.example.com:47812/secret` into
   the Mumble channel description, or the root channel's. Plugins in that channel find the server
   automatically. It can list [several Valheim servers](#several-valheim-servers).
@@ -114,7 +114,8 @@ The mod doesn't need to be installed on clients, and vanilla clients can join.
 3. *Settings → Plugins → Link to Game and transmit position* must be on, or nobody hears *you* in 3D.
 4. Use your character name as your Mumble name, or set it in the ini (below).
 5. Join the channel and load into the world. Mumble's log shows `Valheim Radio: found you ("name") in the
-   game - positional audio active`.
+   game`. If not, it lists the names that are in the game. It also says so if Mumble doesn't ask the plugin for
+   your position, which steps 1 and 3 fix.
 
 ### Optional ini
 
@@ -130,7 +131,7 @@ Edits apply live.
 ;address = vh.example.com:47812   ; instead of the channel tag
 ;key = secret                     ; several servers: address = host:47812,47813 or more address/key lines
 [player]
-name = Ragnar                    ; your character, if your Mumble name differs
+name = Ragnar, Bjorn             ; your characters, if your Mumble name differs
 ;[radio]
 ;start = 40                       ; any radio setting, for you only
 ;squelch = off

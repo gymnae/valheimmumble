@@ -139,11 +139,13 @@ static double gainDb(bool(*audio)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_
 
 static bool logged(const std::string&s){ return std::any_of(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); }
 int multiServer(const char*lib);
+int ownNames(const char*lib);
 void dopplerTests(void*h, FakeServer&srv);
 void hotkeyTests(void*h, FakeServer&srv);
 
 int main(int argc, char**argv){
   if(argc>2 && std::string(argv[2])=="multi") return multiServer(argv[1]);
+  if(argc>2 && std::string(argv[2])=="names") return ownNames(argv[1]);
   printf("settings parsing:\n");
   using Eps=std::vector<vr::Endpoint>;
   auto a=vr::parseAddresses("play.example.com:47900/k3y"); CHECK((a==Eps{{"play.example.com",47900,"k3y"}}), "host:port/key");
@@ -161,8 +163,9 @@ int main(int argc, char**argv){
   CHECK((vr::parseIni("[server]\nkey=k\naddress=h:1\n").servers==Eps{{"h",1,"k"}}) && (vr::parseIni("[server]\naddress=h:1/x\nkey=k\n").servers==Eps{{"h",1,"k"}}), "ini key before address, key line over inline key");
   CHECK((vr::parseIni("[server]\naddress=h:1,2\nkey=k\n").servers==Eps{{"h",1,"k"},{"h",2,"k"}}), "ini several servers, one key");
   CHECK((vr::parseIni("[server]\naddress=h:1\nkey=a\naddress=g:2\nkey=b\n").servers==Eps{{"h",1,"a"},{"g",2,"b"}}), "ini several servers, own keys");
-  CHECK(ini.characterName=="Ragnar the Red" && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch && ini.radio.doppler && *ini.radio.doppler==2, "ini player/radio");
-  CHECK(vr::parseIni("").servers.empty(), "empty ini");
+  CHECK(ini.characterNames==std::vector<std::string>{"Ragnar the Red"} && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch && ini.radio.doppler && *ini.radio.doppler==2, "ini player/radio");
+  CHECK(vr::parseIni("").servers.empty() && vr::parseIni("").characterNames.empty() && vr::parseIni("[player]\nname=\n").characterNames.empty(), "empty ini");
+  CHECK((vr::parseIni("[player]\nname = Ragnar the Red, Bjorn,, Ulf ; comment\nname=Hilda\n").characterNames==std::vector<std::string>{"Ragnar the Red","Bjorn","Ulf","Hilda"}), "ini several names");
   CHECK(vr::decodeDoppler(0)==1 && vr::decodeDoppler(255)==0 && vr::decodeDoppler(50)==1 && vr::decodeDoppler(150)==3, "doppler byte");
 
   auto hk=[](const char*t){ auto k=vr::parseHotkey(t); return k?std::pair<int,int>(k->key,k->mods):std::pair<int,int>(-1,0); };
@@ -360,6 +363,52 @@ int multiServer(const char*lib){
   g_desc="<p>valheim-radio=127.0.0.1:"+std::to_string(D.port)+","+std::to_string(E.port)+"/k1</p>";
   std::this_thread::sleep_for(4s);
   CHECK(logged("use the same Context"), "warns about servers sharing a context");
+
+  sym<void(*)()>(h,"mumble_shutdown")();
+  printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
+  return fails!=0;
+}
+
+// The ini has the name for one game; in another game we are called like in Mumble. And what the log says when we can't be found.
+int ownNames(const char*lib){
+  writeIni("[player]\nname = Viking, Skier\n");
+  FakeServer srv("k","ctx",{{"RAGNAR",0,30,0},{"Bjorn",0,30,90}});
+  g_desc="<p>valheim-radio=127.0.0.1:"+std::to_string(srv.port)+"/k</p>";
+  void*h=dlopen(lib,RTLD_NOW); if(!h){printf("%s\n",dlerror());return 1;}
+  MumbleAPI api=fakeApi();
+  sym<void(*)(void*)>(h,"mumble_registerAPIFunctions")(&api);
+  auto fetch=sym<bool(*)(float*,float*,float*,float*,float*,float*,const char**,const char**)>(h,"mumble_fetchPositionalData");
+  auto audio=sym<bool(*)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_userid_t)>(h,"mumble_onAudioSourceFetched");
+  auto recvData=sym<bool(*)(mumble_connection_t,mumble_userid_t,const uint8_t*,size_t,const char*)>(h,"mumble_onReceiveData");
+  auto identity=[&]{ float v[6][3]; const char*c,*id; return fetch(v[0],v[1],v[2],v[3],v[4],v[5],&c,&id) ? std::string(id) : std::string("-"); };
+  auto becomes=[&](const std::string&want){ for(int i=0;i<60;i++){ if(identity()==want) return true; std::this_thread::sleep_for(50ms); } return false; };
+  auto announces=[&](const std::string&want){ for(int i=0;i<30;i++){ std::string n; auto d=sent; if(sentId==vr::kNameDataID && vr::parseNameAnnouncement(d.data(),d.size(),n) && n==want) return true; std::this_thread::sleep_for(50ms); } return false; };
+  auto count=[&](const std::string&s){ return std::count_if(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); };
+  bool mod;
+
+  printf("name in the ini and Mumble name:\n");
+  sym<mumble_error_t(*)(mumble_plugin_id_t)>(h,"mumble_init")(7);
+  CHECK(becomes("Ragnar"), "nobody has the ini's name: found by the Mumble name");
+  CHECK(announces("Ragnar"), "tells the others the name it was found by");
+  srv.set({{"Skier",0,30,0},{"Ragnar",500,30,0},{"Bjorn",0,30,90}});
+  CHECK(becomes("Skier") && announces("Skier"), "the second name of the list goes before the Mumble name; the others hear of it");
+  auto ann=vr::makeNameAnnouncement("Ulf"); recvData(1,2,ann.data(),ann.size(),vr::kNameDataID);
+  gainDb(audio,2,&mod); CHECK(mod, "a speaker who announced a name nobody has: found by the Mumble name");
+  srv.set({{"Ragnar",500,30,0},{"Skier",500,30,0},{"Viking",0,30,0},{"Bjorn",0,30,1},{"Ulf",0,30,90}});
+  CHECK(becomes("Viking") && announces("Viking"), "all names are there: the first of the list wins");
+  std::this_thread::sleep_for(500ms); CHECK(gainDb(audio,2,&mod)>3, "both names of a speaker are there: the announced one wins");
+
+  for(int i=0;i<120;i++){ identity(); std::this_thread::sleep_for(100ms); }
+  CHECK(!logged("Mumble doesn't ask"), "no warning while Mumble asks for the position");
+  std::this_thread::sleep_for(10500ms);
+  CHECK(count("Mumble doesn't ask")==1, "warns once when Mumble doesn't ask for the position");
+  CHECK(!logged("nobody in the game is called"), "no list of names while found");
+
+  srv.set({{"Hilda",0,30,0},{"Bjorn",0,30,1}}); std::this_thread::sleep_for(4s);
+  CHECK(logged("nobody in the game is called \"Viking\" or \"Skier\" or \"Ragnar\". There are: \"bjorn\", \"hilda\""), "not found: says so and lists who is there");
+  srv.set({{"Hilda",0,30,0}}); std::this_thread::sleep_for(4s);
+  srv.set({}); std::this_thread::sleep_for(4s);
+  CHECK(count("nobody in the game is called")==1, "somebody leaves, nobody there: silent");
 
   sym<void(*)()>(h,"mumble_shutdown")();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
