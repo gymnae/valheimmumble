@@ -14,7 +14,7 @@ import argparse
 import os
 import zipfile
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 
 def main():

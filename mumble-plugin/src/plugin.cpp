@@ -16,6 +16,7 @@
 #include "MumblePlugin.h"
 
 #include "Doppler.h"
+#include "Hotkey.h"
 #include "Protocol.h"
 #include "RadioFx.h"
 #include "Settings.h"
@@ -58,6 +59,7 @@ static void setNonBlocking(socket_t s, bool on) {
 #	include <netinet/in.h>
 #	include <netinet/tcp.h>
 #	include <sys/select.h>
+#	include <signal.h>
 #	include <sys/socket.h>
 #	include <sys/time.h>
 #	include <unistd.h>
@@ -128,6 +130,7 @@ struct Identity {
 	std::unordered_map< mumble_userid_t, std::string > mumbleNames; // normalized Mumble names
 	std::unordered_map< mumble_userid_t, std::string > announced;   // normalized announced character names
 	vr::RadioOverrides overrides;
+	vr::Hotkey toggleRadio;
 	std::vector< vr::Endpoint > endpoints; // effective servers
 };
 std::mutex g_idMtx;
@@ -177,7 +180,11 @@ std::atomic< bool > g_resetVoices{ false };
 std::string g_ctxOut, g_idOut;
 
 std::atomic< bool > g_stop{ false };
-std::thread g_netThread, g_workerThread;
+std::thread g_netThread, g_workerThread, g_hotkeyThread;
+
+// ---- the player's radio switch ----
+std::atomic< bool > g_radioOn{ true };
+std::atomic< int > g_beep{ 0 }; // a beep to play: 1 = switched on, -1 = switched off
 
 double nowSeconds() {
 	return std::chrono::duration< double >(Clock::now().time_since_epoch()).count();
@@ -772,6 +779,9 @@ void workerLoop() {
 			refreshPaSettings();
 			settingsChanged = file.poll(local);
 			checkPaSettings(local.radio);
+			if (settingsChanged && !local.badHotkey.empty()) {
+				logMsg("unknown key \"" + local.badHotkey + "\" for toggleRadio in valheim_radio.ini, e.g. use F8 or Ctrl+Shift+R");
+			}
 			checkContexts();
 		}
 		if (now >= nextMumble || settingsChanged) {
@@ -813,6 +823,7 @@ void workerLoop() {
 			g_ident.myName        = vr::normalizeName(display);
 			g_ident.mumbleNames   = view.names;
 			g_ident.overrides     = local.radio;
+			g_ident.toggleRadio   = local.toggleRadio;
 			if (!view.connected) {
 				g_ident.announced.clear();
 			}
@@ -847,6 +858,96 @@ void workerLoop() {
 			linkedTo = server;
 		}
 	}
+}
+
+// ================================================================================================
+// Hotkey
+// ================================================================================================
+
+// While Mumble has focus, a press is seen twice: by us and as Mumble's key event. Only the first counts.
+enum class KeySource { Keyboard, MumbleEvent };
+void toggleRadio(KeySource source) {
+	static std::mutex mtx;
+	static KeySource lastSource;
+	static Clock::time_point last;
+	const auto now = Clock::now();
+	std::lock_guard< std::mutex > lock(mtx);
+	if (source != lastSource && last != Clock::time_point() && now - last < std::chrono::milliseconds(400)) {
+		return;
+	}
+	lastSource    = source;
+	last          = now;
+	const bool on = !g_radioOn.load();
+	g_radioOn     = on;
+	g_beep        = on ? 1 : -1;
+	queueLog(on ? "radio switched on" : "radio switched off - you only hear players nearby");
+}
+
+void hotkeyLoop() {
+#ifndef _WIN32
+	// Writing to an X server that is gone must not kill Mumble.
+	sigset_t pipe;
+	sigemptyset(&pipe);
+	sigaddset(&pipe, SIGPIPE);
+	pthread_sigmask(SIG_BLOCK, &pipe, nullptr);
+#endif
+	std::unique_ptr< vr::KeyState > keys; // not created, and the keyboard never read, without a hotkey
+	vr::Hotkey current;
+	bool warned  = false;
+	bool wasDown = true; // a key already held when we start doesn't count
+	while (!g_stop) {
+		vr::Hotkey wanted;
+		{
+			std::lock_guard< std::mutex > lock(g_idMtx);
+			wanted = g_ident.toggleRadio;
+		}
+		if (wanted != current) {
+			current = wanted;
+			wasDown = true;
+		}
+		if (!current) {
+			keys.reset();
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			continue;
+		}
+		if (!keys) {
+			keys = std::make_unique< vr::KeyState >();
+		}
+		const std::optional< bool > state = keys->down(current);
+		if (!state && !warned) {
+			warned = true;
+			queueLog("can't see the keyboard (no X11 or XWayland?), so the radio hotkey only works while Mumble has focus");
+		}
+		const bool down = state.value_or(false);
+		if (down && !wasDown) {
+			toggleRadio(KeySource::Keyboard);
+		}
+		wasDown = down;
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	}
+}
+
+// Audio thread: mixes the pending beep into the output. Returns whether it changed anything.
+bool mixBeep(float *mix, uint32_t frames, uint16_t channels, uint32_t rate) {
+	static uint32_t left = 0, total = 1;
+	static float freq = 0.f, phase = 0.f;
+	if (const int beep = g_beep.exchange(0)) {
+		left = total = std::max(1u, rate / 8);
+		freq         = beep > 0 ? 1040.f : 520.f;
+		phase        = 0.f;
+	}
+	if (left == 0 || rate == 0) {
+		return false;
+	}
+	const float edge = static_cast< float >(rate) * 0.01f; // 10 ms fade in and out
+	for (uint32_t i = 0; i < frames && left > 0; ++i, --left) {
+		const float env = std::min({ 1.f, static_cast< float >(total - left) / edge, static_cast< float >(left) / edge });
+		phase += 6.2831853f * freq / static_cast< float >(rate);
+		for (uint16_t c = 0; c < channels; ++c) {
+			mix[i * channels + c] += 0.08f * env * std::sin(phase);
+		}
+	}
+	return true;
 }
 
 // Looks up the local player's pose; returns the snapshot of the server they're on, or null.
@@ -953,6 +1054,7 @@ mumble_error_t mumble_init(mumble_plugin_id_t id) {
 	g_stop         = false;
 	g_netThread    = std::thread(netLoop);
 	g_workerThread = std::thread(workerLoop);
+	g_hotkeyThread = std::thread(hotkeyLoop);
 	logMsg("settings file: " + vr::settingsPath());
 	return MUMBLE_STATUS_OK;
 }
@@ -964,6 +1066,9 @@ void mumble_shutdown() {
 	}
 	if (g_workerThread.joinable()) {
 		g_workerThread.join();
+	}
+	if (g_hotkeyThread.joinable()) {
+		g_hotkeyThread.join();
 	}
 #ifdef _WIN32
 	WSACleanup();
@@ -977,7 +1082,7 @@ MumbleStringWrapper mumble_getDescription() {
 				"Players beyond a configurable distance sound like they are talking over a radio.");
 }
 mumble_version_t mumble_getAPIVersion() { return MUMBLE_PLUGIN_API_VERSION; }
-mumble_version_t mumble_getVersion() { return { 2, 1, 0 }; }
+mumble_version_t mumble_getVersion() { return { 2, 2, 0 }; }
 
 void mumble_registerAPIFunctions(void *apiStruct) {
 	g_api      = MUMBLE_API_CAST(apiStruct);
@@ -1050,6 +1155,20 @@ bool mumble_onReceiveData(mumble_connection_t, mumble_userid_t sender, const uin
 		g_ident.announced[sender] = vr::normalizeName(name);
 	}
 	return true;
+}
+
+// Only while Mumble has focus, and only if the user allows it for this plugin. Useful on Wayland, where
+// hotkeyLoop() can't see the keyboard while a native Wayland window has focus.
+void mumble_onKeyEvent(uint32_t keyCode, bool wasPress) {
+	static vr::KeyEvents events; // Mumble's main thread only
+	vr::Hotkey hotkey;
+	{
+		std::lock_guard< std::mutex > lock(g_idMtx);
+		hotkey = g_ident.toggleRadio;
+	}
+	if (events.event(hotkey, keyCode, wasPress)) {
+		toggleRadio(KeySource::MumbleEvent);
+	}
 }
 
 void mumble_onUserRemoved(mumble_connection_t, mumble_userid_t userID) {
@@ -1153,6 +1272,13 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 		}
 	}
 
+	// Radio switched off: far voices stay clean and fade to silence where they would have become radio.
+	if (wet > 0.f && !g_radioOn) {
+		comp *= 1.f - wet;
+		wet        = 0.f;
+		ownsVolume = true;
+	}
+
 	// Which part of the block (plus Mumble's lookahead) still needs processing.
 	Lookahead &la         = g_lookahead[userID];
 	const double nowSec   = nowSeconds();
@@ -1192,6 +1318,9 @@ bool mumble_onAudioSourceFetched(float *pcm, uint32_t sampleCount, uint16_t chan
 	params.drive   = cfg.drive;
 	params.crackle = cfg.crackle;
 	params.squelch = cfg.squelch;
+	if (!g_radioOn) {
+		params.smoothingSec = 0.08f; // a switch, not a change of distance
+	}
 	if (air) {
 		air->doppler.process(start, todo, channelCount, sampleRate, motion, { cfg.doppler, cfg.start, cfg.full });
 	}
@@ -1239,5 +1368,5 @@ bool mumble_onAudioOutputAboutToPlay(float *mix, uint32_t frames, uint16_t chann
 		air.probe.add(air.block.data(), air.channels, mix, channels, frames);
 		modified = true;
 	}
-	return modified;
+	return mixBeep(mix, frames, channels, rate) || modified; // after the probes, which must not hear it
 }

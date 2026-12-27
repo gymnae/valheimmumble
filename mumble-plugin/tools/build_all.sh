@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="${1:-../dist/valheim_radio.mumble_plugin}"
 ZIG="${ZIG:-python3 -m ziglang}"
-SRC="src/plugin.cpp src/Doppler.cpp src/RadioFx.cpp src/Settings.cpp"
+SRC="src/plugin.cpp src/Doppler.cpp src/Hotkey.cpp src/RadioFx.cpp src/Settings.cpp"
 FLAGS="-std=c++17 -O2 -shared -fvisibility=hidden -Iinclude -Isrc"
 B=build/cross
 rm -rf "$B"
@@ -20,14 +20,14 @@ build() { # zig-target output-file extra-flags...
 	$ZIG c++ -target "$target" $FLAGS "$@" $SRC -o "$out"
 }
 
-build x86_64-windows-gnu  $B/windows-x64/valheim_radio.dll   -s -lws2_32
-build x86-windows-gnu     $B/windows-x86/valheim_radio.dll   -s -lws2_32
-build aarch64-windows-gnu $B/windows-arm64/valheim_radio.dll -s -lws2_32
+build x86_64-windows-gnu  $B/windows-x64/valheim_radio.dll   -s -lws2_32 -luser32
+build x86-windows-gnu     $B/windows-x86/valheim_radio.dll   -s -lws2_32 -luser32
+build aarch64-windows-gnu $B/windows-arm64/valheim_radio.dll -s -lws2_32 -luser32
 
-build x86_64-linux-gnu.2.28           $B/linux-x64/libvalheim_radio.so   -s -fPIC
-build x86-linux-gnu.2.28              $B/linux-x86/libvalheim_radio.so   -s -fPIC
-build aarch64-linux-gnu.2.28          $B/linux-arm64/libvalheim_radio.so -s -fPIC
-build arm-linux-gnueabihf.2.28        $B/linux-armv7/libvalheim_radio.so -s -fPIC -mcpu=generic+v7a
+build x86_64-linux-gnu.2.28           $B/linux-x64/libvalheim_radio.so   -s -fPIC -ldl
+build x86-linux-gnu.2.28              $B/linux-x86/libvalheim_radio.so   -s -fPIC -ldl
+build aarch64-linux-gnu.2.28          $B/linux-arm64/libvalheim_radio.so -s -fPIC -ldl
+build arm-linux-gnueabihf.2.28        $B/linux-armv7/libvalheim_radio.so -s -fPIC -ldl -mcpu=generic+v7a
 
 build x86_64-macos.11.0  $B/macos-x64/libvalheim_radio.dylib   -fPIC
 build aarch64-macos.11.0 $B/macos-arm64/libvalheim_radio.dylib -fPIC

@@ -137,6 +137,28 @@ name = Ragnar                    ; your character, if your Mumble name differs
 ;doppler = 0                      ; no Doppler effect and no added delay
 ```
 
+### Radio hotkey
+
+You can switch your radio off and on with a key, also while the game has focus. Set it in the ini
+(add the section if your file doesn't have it yet):
+
+```ini
+[hotkeys]
+toggleRadio = F8                 ; or e.g. Ctrl+Shift+R, Num5, Pause
+```
+
+- **Off** works like a radio that is switched off: voices get quieter from `StartDistance` on and are silent
+  from `FullDistance`. Nearby voices don't change, and others still hear you. A low beep means off, a high
+  one on. The radio is on again after restarting Mumble.
+- It isn't a Mumble shortcut, because plugins can't add those. The plugin asks the system about this one key
+  (and Ctrl, Shift, ... if you use them), and only if you set it. The game gets the key press too, so pick a key it
+  doesn't use.
+- **Windows:** if the game runs as administrator, Mumble has to as well.
+- **Linux:** works on X11, and on Wayland while an XWayland window has focus, as most games do. Otherwise
+  switch to Mumble and press the key there. For that, allow the plugin to monitor the keyboard in
+  *Settings → Plugins*.
+- **macOS:** the system may ask you to allow Mumble *Input Monitoring*.
+
 ## Building
 
 **Server mod** (needs the .NET SDK and a Valheim install with BepInEx; either the dedicated server or the
@@ -168,6 +190,7 @@ mumble-plugin/tools/build_all.sh   # -> dist/valheim_radio.mumble_plugin (a path
 
 - the plugin end to end, with a fake Mumble API and a fake Valheim server: discovery, wrong key, name
   matching and announcements, radio effect, unlinking, following a player between several servers;
+- the radio hotkey, with a fake X server;
 - the Doppler effect: pitch with jittery position updates, teleports, ends of transmissions;
 - a radio render;
 - the server mod's real C# serializer against the plugin's C++ parser.

@@ -19,6 +19,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 using namespace std::chrono_literals;
 static int fails = 0;
 #define CHECK(c, msg) do { bool _ok = (c); printf("%s %s\n", _ok ? "  ok  " : "  FAIL", msg); if(!_ok) fails++; } while(0)
@@ -48,6 +50,31 @@ static MumbleAPI fakeApi(){
   MumbleAPI api{}; api.log=f_log; api.getMumbleSetting_double=f_set; api.getActiveServerConnection=f_conn; api.isConnectionSynchronized=f_sync;
   api.getLocalUserID=f_self; api.getChannelOfUser=f_chan; api.getUsersInChannel=f_users; api.freeMemory=f_free; api.sendData=f_send;
   api.getUserName=f_uname; api.getChannelDescription=f_desc; api.getChannelName=f_cname; return api; }
+
+// ---- fake X server: just enough protocol for libxcb to read the keyboard ----
+struct FakeX11 {
+  std::mutex m; uint8_t keys[32]={}; std::atomic<int> queries{0}; std::atomic<bool> quit{false}; int lfd, display=0; std::thread t;
+  FakeX11(){ lfd=socket(AF_INET,SOCK_STREAM,0); sockaddr_in sa{}; sa.sin_family=AF_INET; sa.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    for(display=100;display<2000;display++){ sa.sin_port=htons(6000+display); if(!bind(lfd,(sockaddr*)&sa,sizeof sa)) break; } listen(lfd,4); t=std::thread([this]{run();}); }
+  ~FakeX11(){ stop(); }
+  void stop(){ quit=true; if(t.joinable()){ t.join(); close(lfd); } }
+  void set(int code,bool down){ std::lock_guard<std::mutex> l(m); if(down) keys[code/8]|=1<<(code%8); else keys[code/8]&=~(1<<(code%8)); }
+  static bool rd(int c,uint8_t*b,size_t n){ while(n){ ssize_t r=recv(c,b,n,0); if(r<=0) return false; b+=r; n-=r; } return true; }
+  bool wait(int fd){ while(!quit){ fd_set s; FD_ZERO(&s); FD_SET(fd,&s); timeval tv{0,50000}; if(select(fd+1,&s,0,0,&tv)>0) return true; } return false; }
+  void run(){ while(wait(lfd)){ int c=accept(lfd,0,0); if(c>=0){ serve(c); close(c); } } }
+  void serve(int c){
+    uint8_t h[12]; if(!rd(c,h,12)) return; uint16_t an,ad; memcpy(&an,h+6,2); memcpy(&ad,h+8,2); std::vector<uint8_t> auth(((an+3)&~3)+((ad+3)&~3)); if(!auth.empty()&&!rd(c,auth.data(),auth.size())) return;
+    uint8_t setup[40]={1,0,11,0,0,0,8,0}; setup[26]=0xff; setup[27]=0xff; setup[34]=8; setup[35]=255; send(c,setup,40,MSG_NOSIGNAL);
+    uint16_t seq=0;
+    while(wait(c)){
+      uint8_t q[4]; if(!rd(c,q,4)) return; uint16_t len; memcpy(&len,q+2,2); std::vector<uint8_t> body(len*4-4); if(!body.empty()&&!rd(c,body.data(),body.size())) return; seq++;
+      if(q[0]==101){ // GetKeyboardMapping: 2 keysyms per code
+        int first=body[0], n=body[1]; std::vector<uint32_t> r(8+2*n); uint8_t*b=(uint8_t*)r.data(); b[0]=1; b[1]=2; memcpy(b+2,&seq,2); r[1]=2*n;
+        for(int i=0;i<n;i++){ if(first+i==74) r[8+2*i]=0xffc5; if(first+i==37) r[8+2*i]=0xffe3; if(first+i==27){ r[8+2*i]='r'; r[9+2*i]='R'; } } send(c,b,r.size()*4,MSG_NOSIGNAL);
+      } else if(q[0]==44){ queries++; uint8_t r[40]={1,0}; memcpy(r+2,&seq,2); r[4]=2; { std::lock_guard<std::mutex> l(m); memcpy(r+8,keys,32); } send(c,r,40,MSG_NOSIGNAL); }
+    } }
+};
+static FakeX11*g_x=nullptr;
 
 // ---- fake Valheim server ----
 struct P{std::string n; float x,y,z;};
@@ -113,6 +140,7 @@ static double gainDb(bool(*audio)(float*,uint32_t,uint16_t,uint32_t,bool,mumble_
 static bool logged(const std::string&s){ return std::any_of(logs.begin(),logs.end(),[&](const std::string&l){return l.find(s)!=std::string::npos;}); }
 int multiServer(const char*lib);
 void dopplerTests(void*h, FakeServer&srv);
+void hotkeyTests(void*h, FakeServer&srv);
 
 int main(int argc, char**argv){
   if(argc>2 && std::string(argv[2])=="multi") return multiServer(argv[1]);
@@ -136,6 +164,13 @@ int main(int argc, char**argv){
   CHECK(ini.characterName=="Ragnar the Red" && ini.radio.start && *ini.radio.start==10 && ini.radio.squelch && !*ini.radio.squelch && ini.radio.doppler && *ini.radio.doppler==2, "ini player/radio");
   CHECK(vr::parseIni("").servers.empty(), "empty ini");
   CHECK(vr::decodeDoppler(0)==1 && vr::decodeDoppler(255)==0 && vr::decodeDoppler(50)==1 && vr::decodeDoppler(150)==3, "doppler byte");
+
+  auto hk=[](const char*t){ auto k=vr::parseHotkey(t); return k?std::pair<int,int>(k->key,k->mods):std::pair<int,int>(-1,0); };
+  CHECK(hk("F8")==std::pair(MUMBLE_KC_F8+0,0) && hk("ctrl + Shift+r")==std::pair('R'+0,3) && hk("num5")==std::pair(1015,0) && hk("Page Up")==std::pair(MUMBLE_KC_PAGE_UP+0,0)
+        && hk("7")==std::pair('7'+0,0) && hk("f19")==std::pair(MUMBLE_KC_F19+0,0) && hk("")==std::pair(0,0) && hk("none")==std::pair(0,0), "hotkey names");
+  CHECK(hk("F20").first<0 && hk("F0").first<0 && hk("a+b").first<0 && hk("ctrl").first<0 && hk("ctrl+").first<0 && hk("bogus").first<0 && hk("num").first<0, "bad hotkeys rejected");
+  CHECK(vr::parseIni("[hotkeys]\ntoggleRadio = F8 ; comment\n").toggleRadio==*vr::parseHotkey("F8") && vr::parseIni("[hotkeys]\ntoggleRadio=blah\n").badHotkey=="blah" && !vr::parseIni("").toggleRadio, "ini hotkey");
+  FakeX11 x; g_x=&x; setenv("DISPLAY",("127.0.0.1:"+std::to_string(x.display)).c_str(),1);
 
   FakeServer srv("s3cret","valheim-test",{{"Ragnar",10,31.6f,5},{"Bjorn",10,31.6f,10},{"Sigrid",10,31.6f,95},{"Astrid",-80,31.6f,5}}); int port=srv.port;
 
@@ -180,6 +215,7 @@ int main(int argc, char**argv){
   CHECK(!recvData(1,4,(const uint8_t*)"x",1,"other-plugin"), "foreign plugin data ignored");
 
   dopplerTests(h, srv);
+  hotkeyTests(h, srv);
 
   printf("server goes away:\n");
   srv.shutdown();
@@ -188,6 +224,46 @@ int main(int argc, char**argv){
   sym<void(*)()>(h,"mumble_shutdown")();
   printf("shutdown ok\n%s (%d failures)\n", fails? "FAILED":"ALL PASSED", fails);
   return fails!=0;
+}
+
+static void writeIni(const std::string&text){ std::string p=vr::settingsPath(); FILE*f=fopen(p.c_str(),"w"); fputs(text.c_str(),f); fclose(f);
+  // poll() looks at the modification time in seconds
+  static int n=0; timespec t[2]={{0,UTIME_NOW},{time(0)+100+10*n++,0}}; utimensat(AT_FDCWD,p.c_str(),t,0); }
+static std::vector<float> mixVoice(void*h, mumble_userid_t u, int blocks, bool*modified);
+void hotkeyTests(void*h, FakeServer&srv){
+  FakeX11&x=*g_x; bool mod; const auto before=[&]{ std::lock_guard<std::mutex> l(srv.m); return srv.players; }();
+  auto output=sym<bool(*)(float*,uint32_t,uint16_t,uint32_t)>(h,"mumble_onAudioOutputAboutToPlay");
+  auto keyEvent=sym<void(*)(uint32_t,bool)>(h,"mumble_onKeyEvent");
+  auto level=[&](mumble_userid_t u){ auto v=mixVoice(h,u,80,&mod); double e=0; for(int i=60*480;i<80*480;i++) e+=v[i]*v[i]; return 10*log10(e/(20*480)+1e-20); };
+  auto beepHz=[&]{ int n=0; float last=0; bool any=false; for(int b=0;b<20;b++){ std::vector<float> m(960,0.f); any|=output(m.data(),480,2,48000); for(int i=0;i<480;i++){ if(last<=0&&m[2*i]>0) n++; last=m[2*i]; } } return any? n*8 : 0; };
+  auto press=[&](int code){ x.set(code,true); std::this_thread::sleep_for(150ms); x.set(code,false); std::this_thread::sleep_for(150ms); };
+  printf("hotkey:\n");
+  CHECK(x.queries==0, "keyboard never read without a hotkey");
+  srv.set({{"Ragnar",0,30,0},{"Bjorn",0,30,10},{"Sigrid",0,30,90},{"Astrid",0,30,45}});
+  writeIni("[hotkeys]\ntoggleRadio = Ctrl+F8\n"); std::this_thread::sleep_for(2500ms);
+  CHECK(x.queries>0, "reads the keyboard through libxcb"); beepHz();
+  const double near0=level(2), far0=level(3), mid0=level(4);
+  press(74); CHECK(beepHz()==0, "F8 without Ctrl: nothing");
+  x.set(37,true); std::this_thread::sleep_for(100ms); press(74);
+  int hz=beepHz(); printf("        beep %d Hz\n",hz); CHECK(abs(hz-520)<=16, "Ctrl+F8: low beep, radio off");
+  const double near1=level(2), far1=level(3), mid1=level(4); printf("        10 m: %.1f -> %.1f dB, 45 m: %.1f -> %.1f dB, 90 m: %.1f -> %.1f dB\n",near0,near1,mid0,mid1,far0,far1);
+  CHECK(fabs(near1-near0)<0.1, "nearby voice unchanged"); CHECK(far1<-90, "far voice silent"); CHECK(mid1<mid0-3 && mid1>mid0-20, "in between: fading");
+  x.set(74,true); std::this_thread::sleep_for(1000ms); hz=beepHz(); CHECK(abs(hz-1040)<=16 && beepHz()==0, "held for a second: toggles once, high beep, radio on"); x.set(74,false);
+  const double far2=level(3); CHECK(fabs(far2-far0)<1.5, "far voice back");
+  { // toggle in the middle of a transmission
+    std::thread t([&]{ std::this_thread::sleep_for(400ms); x.set(74,true); std::this_thread::sleep_for(100ms); x.set(74,false); }); auto v=mixVoice(h,3,250,&mod); t.join();
+    auto e=[&](int a,int b){ double s=0; for(int i=a*48;i<b*48;i++) s+=v[i]*v[i]; return 10*log10(s/((b-a)*48)+1e-20); };
+    double a=e(250,390), b=e(900,950), c=e(2400,2490); printf("        far voice before %.1f dB, 0.5 s after %.1f dB, 2 s after %.1f dB\n",a,b,c); CHECK(b<a-30 && c<-90, "switched off mid-sentence: fades out"); }
+  beepHz(); x.set(37,false); std::this_thread::sleep_for(500ms);
+  keyEvent(MUMBLE_KC_F8,true); keyEvent(MUMBLE_KC_F8,false); CHECK(beepHz()==0, "Mumble's key event without Ctrl: nothing");
+  keyEvent(MUMBLE_KC_CONTROL,true); keyEvent(MUMBLE_KC_F8,true); keyEvent(MUMBLE_KC_F8,true); keyEvent(MUMBLE_KC_F8,false); CHECK(abs(beepHz()-1040)<=16, "Mumble's key event (Mumble has focus): radio on");
+  std::this_thread::sleep_for(500ms); x.set(37,true); std::this_thread::sleep_for(60ms); x.set(74,true); keyEvent(MUMBLE_KC_F8,true); std::this_thread::sleep_for(150ms); x.set(74,false); keyEvent(MUMBLE_KC_F8,false); keyEvent(MUMBLE_KC_CONTROL,false); x.set(37,false);
+  CHECK(abs(beepHz()-520)<=16, "seen both ways: toggles once");
+  x.stop(); std::this_thread::sleep_for(300ms);
+  keyEvent(MUMBLE_KC_CONTROL,true); keyEvent(MUMBLE_KC_F8,true); keyEvent(MUMBLE_KC_F8,false); keyEvent(MUMBLE_KC_CONTROL,false); CHECK(abs(beepHz()-1040)<=16, "X server gone: still alive, Mumble's key event works");
+  std::this_thread::sleep_for(300ms); CHECK(logged("can't see the keyboard") && logged("radio switched off"), "logged");
+  writeIni("[hotkeys]\ntoggleRadio = F99\n"); std::this_thread::sleep_for(2500ms); CHECK(logged("unknown key \"F99\""), "bad key explained");
+  { std::lock_guard<std::mutex> l(srv.m); srv.players=before; } std::this_thread::sleep_for(200ms);
 }
 
 // A speaker's transmission through a fake Mumble mix (positional: ear gains and interaural offsets, buffer

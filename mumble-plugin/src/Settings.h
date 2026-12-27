@@ -7,6 +7,7 @@
 // of the radio parameters the server hands out.
 #pragma once
 
+#include "Hotkey.h"
 #include "Protocol.h"
 
 #include <cstdint>
@@ -37,6 +38,8 @@ struct LocalSettings {
 	std::vector< Endpoint > servers; // [server] address/key
 	std::string characterName;       // [player] name
 	RadioOverrides radio;            // [radio] ...
+	Hotkey toggleRadio;              // [hotkeys] toggleRadio
+	std::string badHotkey;           // what it said, if we didn't understand it
 };
 
 // The most servers used at once; further ones are ignored.

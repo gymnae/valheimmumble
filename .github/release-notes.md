@@ -1,10 +1,10 @@
 Positional audio for Valheim in Mumble, with a walkie-talkie radio effect for distant players. Players keep a vanilla game; they only install a Mumble plugin.
 
-## New in 2.1.0
+## New in 2.2.0
 
-- **Several Valheim servers in one Mumble channel.** List them all and the plugin follows you to whichever one you are playing on: `valheim-radio=your.server.address:47812,47813,47814/yourkey`. Different hosts and keys work too, see [Several Valheim servers](https://github.com/gymnae/valheimmumble#several-valheim-servers).
-- Existing channel tags and ini files keep working. If a description or ini file already lists more than one server, the extra ones used to be ignored and are now used.
-- Players need the new Mumble plugin for this. The server mod has no functional changes, so updating it is optional.
+- **Doppler effect, on by default.** Voices rise in pitch while someone comes towards you and drop as they move away: subtle when running, clear at skiing speed. Voices now arrive as late as sound would, up to 87 ms at 30 m and about 131 ms over the radio. Set `doppler = 0` under `[radio]` in the plugin's ini file to turn the effect and the delay off, or up to 3 to exaggerate it.
+- **Radio hotkey.** Switch your radio off and on while playing: far-away voices go silent, nearby ones stay. Add `toggleRadio = F8` under `[hotkeys]` in the ini file. See [Radio hotkey](https://github.com/gymnae/valheimmumble#radio-hotkey) for the keys and notes on Windows, Linux and macOS.
+- Players need the new Mumble plugin for both. Updating the server mod is optional: it adds a `Doppler` setting for everyone. Old and new versions work together.
 
 ## Downloads
 

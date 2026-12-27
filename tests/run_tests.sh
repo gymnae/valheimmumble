@@ -8,10 +8,10 @@ P="$ROOT/mumble-plugin"
 
 echo "== building plugin"
 g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -I"$P/include" -I"$P/src" \
-    "$P/src/plugin.cpp" "$P/src/Doppler.cpp" "$P/src/RadioFx.cpp" "$P/src/Settings.cpp" -o "$OUT/libvalheim_radio.so" -pthread
+    "$P/src/plugin.cpp" "$P/src/Doppler.cpp" "$P/src/Hotkey.cpp" "$P/src/RadioFx.cpp" "$P/src/Settings.cpp" -o "$OUT/libvalheim_radio.so" -pthread -ldl
 
 echo "== plugin end-to-end (fake Mumble + fake Valheim server)"
-g++ -std=c++17 -O1 -I"$P/include" -I"$P/src" "$ROOT/tests/plugin_harness.cpp" "$P/src/Settings.cpp" \
+g++ -std=c++17 -O1 -I"$P/include" -I"$P/src" "$ROOT/tests/plugin_harness.cpp" "$P/src/Settings.cpp" "$P/src/Hotkey.cpp" \
     -o "$OUT/harness" -ldl -pthread
 mkdir -p "$OUT/xdg/Mumble"
 mkdir -p "$OUT/xdg-multi/Mumble"

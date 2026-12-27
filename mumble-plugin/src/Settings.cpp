@@ -103,6 +103,15 @@ namespace {
 ; Mumble and the plugin agree and nothing needs amplifying:
 ;   Minimum Distance = 2 m, Maximum Distance = `start` (30 m),
 ;   Minimum Volume = `radioVolume` (70 %). Never set Minimum Volume to 0.
+
+[hotkeys]
+; Switches your radio off and on, also while the game has focus. Off: you only
+; hear players nearby, far-away ones are silent. Others can still hear you.
+; A high beep means on, a low one off. It is on again when Mumble restarts.
+; Keys: A-Z, 0-9, F1-F19, Num0-Num9, Insert, Delete, Home, End, PageUp,
+; PageDown, Pause, ScrollLock; optionally with Ctrl+, Shift+, Alt+ or Super+.
+; The game gets the key press too, so pick one it doesn't use.
+; toggleRadio = F8
 )";
 
 } // namespace
@@ -267,6 +276,10 @@ LocalSettings parseIni(const std::string &content) {
 			}
 		} else if (section == "player" && key == "name") {
 			s.characterName = val;
+		} else if (section == "hotkeys" && key == "toggleradio") {
+			const auto h  = parseHotkey(val);
+			s.toggleRadio = h.value_or(Hotkey());
+			s.badHotkey   = h ? "" : val;
 		} else if (section == "radio") {
 			RadioOverrides &r = s.radio;
 			if (key == "enabled") r.enabled = toBool(val);
